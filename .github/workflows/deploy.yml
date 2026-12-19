@@ -5,7 +5,7 @@ on:
     branches: [main]
   workflow_dispatch:
   repository_dispatch:
-    types: [boxcut-updated, caffeine-updated]
+    types: [boxcut-updated, caffeine-updated, deeper-ascent-updated]
 
 permissions:
   contents: read
@@ -35,6 +35,13 @@ jobs:
           repository: sayildiz/caffeine-tracker
           path: caffeine-src
 
+      - name: Checkout deeper-ascent web build
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: deeper-ascent-dist
+          path: deeper-src
+
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -55,11 +62,15 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p _site
-          rsync -a --exclude '.git' --exclude '.github' --exclude '.gitignore' --exclude 'README.md' --exclude 'boxcut-src' --exclude '_site' --exclude 'boxcut' --exclude 'caffeine-src' --exclude 'caffeine' ./ _site/
+          rsync -a --exclude '.git' --exclude '.github' --exclude '.gitignore' --exclude 'README.md' --exclude 'boxcut-src' --exclude '_site' --exclude 'boxcut' --exclude 'caffeine-src' --exclude 'caffeine' --exclude 'deeper-src' ./ _site/
           mkdir -p _site/boxcut
           cp -R boxcut-src/dist/. _site/boxcut/
           mkdir -p _site/caffeine
           cp -R caffeine-src/dist/. _site/caffeine/
+          if [ -f deeper-src/index.html ]; then
+            mkdir -p _site/deeper-ascent
+            rsync -a --exclude '.git' deeper-src/ _site/deeper-ascent/
+          fi
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

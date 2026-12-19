@@ -12,6 +12,10 @@ Personal site for [sametyildiz.dev](https://sametyildiz.dev), published with Git
 - `boxcut/` and `caffeine/` are **not** committed. The deploy workflow builds
   them from their own repositories (`sayildiz/boxcut`, `sayildiz/caffeine-tracker`)
   and copies them into the published site.
+- `deeper-ascent/` is **not** committed. Its release workflow in
+  `sayildiz/deeper-ascent` builds the WebAssembly bundle and force-pushes it to the
+  `deeper-ascent-dist` branch of this repo, then dispatches `deeper-ascent-updated`
+  to trigger this site's deploy workflow, which copies it into `_site/deeper-ascent/`.
 
 ## Local preview
 
@@ -32,8 +36,9 @@ Push to `main`, or run the **Deploy site** workflow manually. The workflow:
 
 1. checks out this repo plus the `boxcut` and `caffeine-tracker` repos,
 2. builds both with Bun,
-3. assembles `_site/` from this repo and the two builds,
-4. publishes `_site/` to GitHub Pages.
+3. checks out the latest `deeper-ascent-dist` branch build, if present,
+4. assembles `_site/` from this repo and the three builds,
+5. publishes `_site/` to GitHub Pages.
 
 ## Contact and spam
 
