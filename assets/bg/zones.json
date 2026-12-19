@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "art_direction": "grim gothic, Berserk-like: charcoal/ink base + bone, blood red, mysterious purple, ember rim light",
+  "corridor": {
+    "camera": { "pos": [-11.8, 9.0, 0.2], "look": [1.1, 0.9, -0.1], "fov_deg": 62.5 },
+    "scroll_speed": 6.0,
+    "fog": { "falloff": "linear", "start": 22.0, "end": 44.0 },
+    "layers": {
+      "ground": { "factor": 1.0, "y": 0.0, "tile_world_size": 2.0 },
+      "mid_pillars": { "factor": 0.5, "z": [-6.0, 6.0], "spacing_x": 8.0, "span": 80.0 },
+      "far_columns": { "factor": 0.18, "z": [-14.0, 14.0], "spacing_x": 12.0, "span": 120.0 },
+      "backdrop": { "factor": 0.0, "x": 32.0, "size_y": 30.0, "size_z": 60.0 }
+    }
+  },
+  "transition": {
+    "every_layers": 10,
+    "duration_sec": 1.8,
+    "blend": "smoothstep",
+    "crossfade": ["clear_color", "fog_color", "zone_material_tint", "emissive_palette", "particles", "backdrop_motif"]
+  },
+  "zones": [
+    {
+      "id": "hell",
+      "name": "Hell",
+      "layers": [1, 10],
+      "mood": "Trapped in a furnace-cathedral: charcoal stone, blood-red embers, purple arcane wrongness.",
+      "fog_color": "#07060a",
+      "clear_color": "#07060a",
+      "palette": {
+        "charcoal": "#0b0a0e",
+        "stone_mid": "#33222a",
+        "stone_shadow": "#1b131c",
+        "purple": "#3a2354",
+        "purple_glow": "#8a58c4",
+        "blood": "#c8241f",
+        "ember": "#ff5a2e",
+        "ember_rim": "#ffb36b",
+        "bone": "#b7a896"
+      },
+      "light": "ember key from furnace gate + pillar sconces, purple bounce in shadows, heavy vignette",
+      "fx": ["embers", "ash", "blood_red_cracks", "purple_sigil"]
+    },
+    {
+      "id": "underdark",
+      "name": "Underdark",
+      "layers": [11, 20],
+      "mood": "Drowned gothic crypt: wet stone, breathing dark, teal fungus and violet crystal glow.",
+      "fog_color": "#061015",
+      "clear_color": "#061015",
+      "palette": {
+        "abyss": "#061015",
+        "wet_slate": "#0d1e25",
+        "deep_teal": "#1c8f8c",
+        "bio_teal": "#49e0d0",
+        "crystal_purple": "#9a6cff",
+        "pale_mist": "#b8fff4",
+        "bone_teal": "#6a9a98"
+      },
+      "light": "cold teal bioluminescence + violet crystal point lights, damp specular rims",
+      "fx": ["spores", "water_drips", "puddle_reflections", "low_mist"]
+    },
+    {
+      "id": "surface",
+      "name": "Surface",
+      "layers": [21, 30],
+      "mood": "Grounded earth and rain-slick ruins under a heavy overcast dawn — brief release, colder light.",
+      "fog_color": "#a7a296",
+      "clear_color": "#a7a296",
+      "palette": {
+        "earth_charcoal": "#161412",
+        "wet_earth": "#2b231d",
+        "ruin_stone": "#77705f",
+        "moss": "#586a48",
+        "dawn_haze": "#d9cdb5",
+        "dawn_gold": "#e8c78f",
+        "faded_banner_red": "#7a2a22"
+      },
+      "light": "diffuse overcast dawn skylight, weak warm horizon rim, long soft shadows",
+      "fx": ["drifting_mist", "wet_highlights", "leaves", "distant_crows"]
+    },
+    {
+      "id": "sky",
+      "name": "Sky",
+      "layers": [31, 40],
+      "mood": "A gothic cathedral swallowed by storm sky: howling wind, thunder-light, something vast above.",
+      "fog_color": "#2c3446",
+      "clear_color": "#2c3446",
+      "palette": {
+        "storm_charcoal": "#141824",
+        "storm_slate": "#2c3a52",
+        "cloud_blue": "#5f7894",
+        "lightning_white": "#e8f2ff",
+        "celestial_purple": "#6b4bc4",
+        "echo_gold": "#b79a5a"
+      },
+      "light": "lightning flashes + cold celestial skylight, violet energy rims on spires, cloud-gap shafts",
+      "fx": ["rain_sheets", "wind_streaks", "lightning", "cloud_debris"]
+    },
+    {
+      "id": "heaven",
+      "name": "Heaven",
+      "layers": [41, 50],
+      "mood": "Ivory-gold cathedral light — immaculate, euphoric, deeply wrong: eyes in halos, thorns in the filigree.",
+      "fog_color": "#cfc4b1",
+      "clear_color": "#cfc4b1",
+      "palette": {
+        "ivory_marble": "#efe4cc",
+        "shadow_umber": "#8f836c",
+        "holy_gold": "#d9b25f",
+        "white_gold": "#fff6e2",
+        "wrong_purple": "#6b3fc4",
+        "wrong_blood": "#a8201c"
+      },
+      "light": "blinding gold halo/gate key with warm rim; wrongness leaks as purple glow and blood-red eyes",
+      "fx": ["gold_motes", "white_feathers", "black_ash", "watching_eye_sigils"]
+    }
+  ]
+}

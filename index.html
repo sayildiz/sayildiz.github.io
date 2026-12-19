@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Deeper Ascent</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      // Cap the WebGL backing-store resolution on high-DPI (Retina) displays.
+      // The game renders through WebGL2 (ANGLE); at the native 2x pixel ratio the
+      // 3D scene + bloom/tonemap + VFX overdraw run out of 16.7 ms frame headroom
+      // and drop a frame on hits. Rendering at <= 1.25x CSS pixels (browser
+      // upscales to the display) leaves plenty of headroom and stays crisp.
+      // Optional override for testing: ?res=1.0 .. 2.0
+      (function () {
+        var MAX_RENDER_DPR = 1.25;
+        var m = /[?&]res=([0-9]*\.?[0-9]+)/.exec(location.search);
+        var cap = MAX_RENDER_DPR;
+        if (m) {
+          var v = parseFloat(m[1]);
+          if (isFinite(v)) cap = Math.max(0.5, Math.min(2.0, v));
+        }
+        var real = window.devicePixelRatio || 1;
+        if (!(real > cap)) return;
+        // winit sizes the canvas from ResizeObserverEntry.devicePixelContentBoxSize
+        // (raw device pixels, ignores devicePixelRatio) when available, so hide it
+        // to take winit's contentRect * devicePixelRatio fallback path. Only install
+        // the devicePixelRatio override if that fallback is guaranteed to be used;
+        // otherwise leave the page untouched rather than risk a coordinate mismatch.
+        var proto = window.ResizeObserverEntry && ResizeObserverEntry.prototype;
+        var fallback = true;
+        if (proto && "devicePixelContentBoxSize" in proto) {
+          try { delete proto.devicePixelContentBoxSize; } catch (e) {}
+          fallback = !("devicePixelContentBoxSize" in proto);
+        }
+        if (!fallback) return;
+        try {
+          Object.defineProperty(window, "devicePixelRatio", {
+            configurable: true,
+            get: function () { return cap; }
+          });
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+      /* !important beats the inline width/height our wasm build sets on the canvas */
+      canvas { display: block; width: 100vw !important; height: 100vh !important; }
+      #loading {
+        position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; gap: 0.9rem;
+        background: radial-gradient(circle at 50% 40%, #1a0d14 0%, #070508 58%, #000 100%);
+        color: #c4b5fd; font-family: Georgia, "Times New Roman", serif;
+        letter-spacing: 0.32em; text-align: center; pointer-events: none;
+        transition: opacity 0.45s ease;
+      }
+      #loading.is-hidden { opacity: 0; }
+      #loading .title { font-size: clamp(1.6rem, 5vw, 3rem); color: #e9d5ff;
+        text-shadow: 0 0 24px rgba(167, 139, 250, 0.45), 0 0 4px rgba(239, 68, 68, 0.35); }
+      #loading .sub { font-size: clamp(0.7rem, 2vw, 0.95rem); color: #8a6f7d;
+        animation: pulse 1.8s ease-in-out infinite; }
+      #loading.is-error .sub { animation: none; opacity: 0.95; color: #fca5a5;
+        letter-spacing: 0.06em; line-height: 1.5; max-width: 80vw; white-space: pre-wrap; }
+      @keyframes pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) { #loading .sub { animation: none; opacity: 0.8; } }
+    </style>
+  <link rel="modulepreload" href="/deeper-ascent/deeper-ascent-b6812be61f6d7259.js" crossorigin="anonymous" integrity="sha384-nRuoQo190o8lx4RJrW9YBaFX3pmZhUufkhX8vkl2J9NU++P97mUGSfV1neylGuWE"><link rel="preload" href="/deeper-ascent/deeper-ascent-a13b939f6b48ca62_bg.wasm" crossorigin="anonymous" integrity="sha384-7f2IxQiSjaBE8FoMNdxWBpPTYGbSUsJh4Kp514RbLK6q8GCC85XCtTWqKqLnBsGl" as="fetch" type="application/wasm"></head>
+  <body>
+    <div id="loading" role="status" aria-live="polite">
+      <div class="title">DEEPER ASCENT</div>
+      <div class="sub">DESCENDING&hellip;</div>
+    </div>
+    
+<script type="module">
+import init, * as bindings from '/deeper-ascent/deeper-ascent-b6812be61f6d7259.js';
+
+const wasm = await init({ module_or_path: '/deeper-ascent/deeper-ascent-a13b939f6b48ca62_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    
+    <script>
+      const loadingEl = document.getElementById("loading");
+      const loadingSub = loadingEl ? loadingEl.querySelector(".sub") : null;
+      function hideLoading() {
+        if (!loadingEl || loadingEl.classList.contains("is-hidden") || loadingEl.classList.contains("is-error")) return;
+        loadingEl.classList.add("is-hidden");
+      }
+      // Surface startup failures instead of leaving "DESCENDING…" up forever.
+      function showStartupError(msg) {
+        if (!loadingEl) return;
+        loadingEl.classList.remove("is-hidden");
+        loadingEl.classList.add("is-error");
+        const title = loadingEl.querySelector(".title");
+        if (title) title.textContent = "STARTUP FAILED";
+        if (loadingSub) loadingSub.textContent = msg + "\nSee the browser console for details.";
+      }
+      window.addEventListener("error", (e) => {
+        showStartupError(String((e && (e.message || e.error)) || "Script error"));
+      });
+      window.addEventListener("unhandledrejection", (e) => {
+        showStartupError(String((e && e.reason) || "Unhandled rejection"));
+      });
+      // If the wasm never creates its canvas, say so rather than hanging silently.
+      setTimeout(() => {
+        if (!document.querySelector("canvas") && loadingEl && !loadingEl.classList.contains("is-error")) {
+          if (loadingSub) loadingSub.textContent = "STILL LOADING — CHECK THE CONSOLE IF THIS PERSISTS…";
+        }
+      }, 20000);
+
+      // Bevy creates the canvas once the wasm has booted; hide the overlay then.
+      const canvasObserver = new MutationObserver(() => {
+        const c = document.querySelector("canvas");
+        if (c) {
+          hideLoading();
+          fitCanvas();
+        }
+      });
+      canvasObserver.observe(document.documentElement, { childList: true, subtree: true });
+
+      // Tell Bevy the real browser window size once the canvas exists (winit resizes on 'resize').
+      // Never dispatch 'resize' from inside a 'resize' handler: that recurses forever and
+      // floods winit (RangeError: Maximum call stack size exceeded). CSS keeps the canvas
+      // at 100vw/100vh afterwards; real window resizes reach winit on their own.
+      let initialResizeSent = false;
+      function fitCanvas() {
+        const c = document.querySelector("canvas");
+        if (!c) return;
+        c.style.width = "100vw";
+        c.style.height = "100vh";
+        if (initialResizeSent) return;
+        initialResizeSent = true;
+        requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+      }
+      if (document.querySelector("canvas")) { hideLoading(); fitCanvas(); }
+      window.addEventListener("load", () => { fitCanvas(); setTimeout(fitCanvas, 300); });
+    </script>
+  </body>
+</html>
