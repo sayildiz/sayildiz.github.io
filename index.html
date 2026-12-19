@@ -102,6 +102,24 @@
     </main>
 
     <canvas id="ascii" aria-hidden="true"></canvas>
+    <svg class="drop-defs" aria-hidden="true" focusable="false">
+      <defs>
+        <filter id="drop-refract" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">
+          <feImage id="drop-refract-map" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map"/>
+          <feDisplacementMap id="drop-refract-warp" in="SourceGraphic" in2="map" scale="0" xChannelSelector="R" yChannelSelector="G"/>
+        </filter>
+      </defs>
+    </svg>
+    <div class="drop-lens" id="droplet-lens" aria-hidden="true" inert hidden>
+      <div class="drop-stage" id="droplet-stage">
+        <div class="drop-warp" id="droplet-warp">
+          <div class="drop-source" id="droplet-source"></div>
+        </div>
+      </div>
+    </div>
+    <canvas id="droplet-goo" aria-hidden="true" hidden></canvas>
+    <canvas id="droplet-fluid" aria-hidden="true" hidden></canvas>
+    <canvas id="droplet" aria-hidden="true" hidden></canvas>
 
     <div class="name-menu" id="name-menu" role="menu" aria-label="Name actions" hidden>
       <button type="button" role="menuitem" id="copy-name">Copy name</button>
@@ -113,7 +131,7 @@
       const nameEl = document.getElementById('name');
       const glyphs = ['(', ')', '{', '}', '~', ',', "'", '/', '\\', '·'];
       let P = [], L = [], W, H;
-      let drag = null, pointer = { x: -999, y: -999 }, blockClick = false;
+      let drag = null, pendingDrag = null, pointer = { x: -999, y: -999 }, blockClick = false;
       let anim = null;
       let nameFont = '400 32px "Jetbrains Mono", monospace';
       let lastScroll = window.scrollY;
@@ -232,49 +250,1918 @@
         c.style.width = W + 'px';
         c.style.height = H + 'px';
         x.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drag = null; anim = null;
+        drag = null; pendingDrag = null; anim = null;
+        abortDrop(true);
+        resizeDroplet();
         P = Array.from({ length: reduced ? 18 : 55 }, () => makePetal());
         buildName();
         fitKeyboard();
       }
 
-      addEventListener('pointerdown', (e) => {
-        /* never let the drifting glyphs swallow clicks on links or controls */
-        if (e.target.closest && e.target.closest('a, summary, button, iframe, input, select, textarea, label, .name-menu')) return;
-        if (e.button !== 0 || e.ctrlKey) return;
+      /* ---------- droplet lens ---------- */
+      const HOLD_MS = 2000;
+      const HOLD_DELAY = 160;
+      const HOLD_MOVE = 7;
+      const GRAB_MOVE = 5;
+      const MAX_R = 62;
+      const GROW_MS = 760;
+      const NECK = 26;
+      const MAG = 1.6;
+      const SPRING_K = 190;      // neck stiffness per unit mass
+      const SPRING_CX = 3.2;     // horizontal damping relative to the cursor
+      const SPRING_CY = 2.4;     // vertical damping in world space
+      const HANG_G = 1500;       // gravity pulling the drop into a pendulum
+      const SNAP_SPEED = 1200;   // cursor speed that tears the neck (px/s)
+      const SNAP_STRETCH = 34;   // extra neck length that tears it (px)
+      const WOBBLE_K = 190;
+      const WOBBLE_C = 9.5;
+      const FLY_G = 1850;
+      const P_G = 1700;
+      const P_BOUNCE = .16;
+      const WALL_BOUNCE = .42;
+      const WALL_SPLASH_SPEED = 340; // normal impact speed that bursts a flung drop on a side wall
+      const SLAM_SPEED = 950;        // cursor speed that splashes a still-attached drop into an edge
+      const DRAIN_PULL = 3.4;
+      const DRAIN_FRICTION = 1.6;
+      const WALL_MARGIN = 1.5;   // keep the water inside the viewport edge
+      const WALL_SQUASH = .3;    // max analytic squash before the ring relaxes it against a wall
+      const WALL_G = FLY_G * .94; // near free-fall gravity along a vertical pane
+      const WALL_DRAG = .16;      // gentle thin-film drag while rolling
+      const WALL_MAX_V = 2200;    // safety cap, almost free-fall speed
+      const WALL_TETHER_K = 320;  // cursor-tethered cling stiffness
+      const WALL_TETHER_C = 26;   // cursor-tethered cling damping
+      const TAU = Math.PI * 2;
+      const neckRest = r => Math.max(1.5, NECK + r * .92 - HANG_G / SPRING_K);
+
+      const fx = document.getElementById('droplet');
+      const fxCtx = fx.getContext('2d');
+      const lensEl = document.getElementById('droplet-lens');
+      const stageEl = document.getElementById('droplet-stage');
+      const warpEl = document.getElementById('droplet-warp');
+      const sourceEl = document.getElementById('droplet-source');
+      const refractFilter = document.getElementById('drop-refract');
+      const refractMapEl = document.getElementById('drop-refract-map');
+      const refractWarpEl = document.getElementById('drop-refract-warp');
+      const warpCanvas = document.createElement('canvas');
+      const warpCtx = warpCanvas.getContext('2d');
+      const fmt = n => String(Math.round(n * 100) / 100);
+
+      const drop = {
+        state: 'idle', t0: 0, lastT: 0, pointerDown: false,
+        anchorX: 0, anchorY: 0, startX: 0, startY: 0,
+        bx: 0, by: 0, vx: 0, vy: 0, pvx: 0, pvy: 0, rawVx: 0, rawVy: 0,
+        r: 0, rDraw: 0, growStart: 0, pSpeed: 0, lastPX: 0, lastPY: 0, scrollY: 0,
+        wob: 0, wobV: 0,
+        wall: 0, wallWob: 0, wallWobV: 0,
+        wallTether: false, wallTetherY: 0, wallPeelX: 0,
+        stickCool: 0, snapCool: 0, grab: null,
+        mirror: null, mctx: null, iframes: []
+      };
+      let beads = [];
+      let particles = [];
+
+      /* goo canvas (blurred additive blobs, thresholded by CSS filter) */
+      const goo = document.getElementById('droplet-goo');
+      const gooCtx = goo.getContext('2d');
+      let gooSprite = null;
+
+      function resizeDroplet() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        for (const cv of [fx, goo]) {
+          cv.width = Math.round(W * dpr);
+          cv.height = Math.round(H * dpr);
+          cv.style.width = W + 'px';
+          cv.style.height = H + 'px';
+        }
+        fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        gooCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (!gooSprite) {
+          gooSprite = document.createElement('canvas');
+          gooSprite.width = 96; gooSprite.height = 96;
+          const s = gooSprite.getContext('2d');
+          const g = s.createRadialGradient(48, 48, 0, 48, 48, 48);
+          g.addColorStop(0, 'rgba(245,252,255,1)');
+          g.addColorStop(.32, 'rgba(180,220,255,.95)');
+          g.addColorStop(.6, 'rgba(110,175,250,.58)');
+          g.addColorStop(.84, 'rgba(60,115,205,.22)');
+          g.addColorStop(1, 'rgba(0,0,0,0)');
+          s.fillStyle = g;
+          s.fillRect(0, 0, 96, 96);
+        }
+        resizeFluid();
+      }
+
+
+      /* WebGL splash fluid: particles -> density field -> lit water surface */
+      const fluid = document.getElementById('droplet-fluid');
+      let fluidGl = null, fluidFailed = false;
+
+      const FLUID_DENSITY_VS = `
+        attribute vec2 aPos;
+        attribute float aSize;
+        uniform vec2 uView;
+        uniform vec2 uRes;
+        void main() {
+          vec2 clip = vec2(aPos.x / uView.x * 2.0 - 1.0, 1.0 - aPos.y / uView.y * 2.0);
+          gl_Position = vec4(clip, 0.0, 1.0);
+          gl_PointSize = max(1.0, aSize * uRes.x / uView.x);
+        }
+      `;
+      const FLUID_DENSITY_FS = `
+        precision mediump float;
+        uniform float uGain;
+        void main() {
+          vec2 p = gl_PointCoord * 2.0 - 1.0;
+          float r2 = dot(p, p);
+          if (r2 > 1.0) discard;
+          float k = 1.0 - r2;
+          gl_FragColor = vec4(k * k * uGain, 0.0, 0.0, 1.0);
+        }
+      `;
+      const FLUID_SHADE_VS = `
+        attribute vec2 aClip;
+        varying vec2 vUv;
+        void main() {
+          vUv = aClip * 0.5 + 0.5;
+          gl_Position = vec4(aClip, 0.0, 1.0);
+        }
+      `;
+      const FLUID_SHADE_FS = `
+        #ifdef GL_FRAGMENT_PRECISION_HIGH
+        precision highp float;
+        #else
+        precision mediump float;
+        #endif
+        varying vec2 vUv;
+        uniform sampler2D uDensity;
+        uniform vec2 uRes;
+        uniform vec2 uCss;
+        uniform float uDensScale;
+        uniform float uTime;
+
+        float hash(vec2 p) {
+          return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+        }
+
+        void main() {
+          vec2 uv = vUv;
+          vec2 tx = 1.0 / uRes;
+          float d = texture2D(uDensity, uv).r;
+          if (d < 0.22) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+          float dl = texture2D(uDensity, uv - vec2(tx.x, 0.0)).r;
+          float dr = texture2D(uDensity, uv + vec2(tx.x, 0.0)).r;
+          float dd = texture2D(uDensity, uv - vec2(0.0, tx.y)).r;
+          float du = texture2D(uDensity, uv + vec2(0.0, tx.y)).r;
+
+          const float ISO = 0.38;
+          float edge = smoothstep(ISO - 0.012, ISO + 0.03, d);
+          /* crisp contour core + wider soft inner falloff; the body itself
+             stays see-through, with light only hugging the curved surface */
+          float shell = edge * (1.0 - smoothstep(ISO + 0.025, ISO + 0.09, d));
+          float shellSoft = edge * (1.0 - smoothstep(ISO + 0.02, ISO + 0.2, d));
+          float inside = smoothstep(ISO + 0.004, ISO + 0.045, d);
+
+          /* inner offset strokes: shifting the density lookup toward the light
+             pulls the iso-contour inside the water on the lit side for glossy
+             oval sheen, opposite shift gives a caustic bounce on the shadow side */
+          vec2 lightUv = normalize(vec2(-0.48, 0.62));
+          float dLit = texture2D(uDensity, uv + lightUv * (4.6 / uCss)).r;
+          float dShade = texture2D(uDensity, uv - lightUv * (5.2 / uCss)).r;
+          float litShell = smoothstep(ISO - 0.014, ISO + 0.032, dLit) *
+                           (1.0 - smoothstep(ISO + 0.02, ISO + 0.1, dLit));
+          float shadeShell = smoothstep(ISO - 0.014, ISO + 0.032, dShade) *
+                             (1.0 - smoothstep(ISO + 0.02, ISO + 0.1, dShade));
+          float sheen = inside * litShell;
+          float bounce = inside * shadeShell;
+
+          /* broad translucent gloss bands hugging the lit/shadow flanks: these
+             give droplets volume on a black backdrop without filling the body */
+          float dLitSoft = texture2D(uDensity, uv + lightUv * (11.0 / uCss)).r;
+          float dShadeSoft = texture2D(uDensity, uv - lightUv * (12.0 / uCss)).r;
+          float litGlow = inside * (1.0 - smoothstep(ISO - 0.05, ISO + 0.22, dLitSoft));
+          float shadeGlow = inside * (1.0 - smoothstep(ISO - 0.05, ISO + 0.22, dShadeSoft));
+
+          vec2 g = vec2(dr - dl, du - dd) * (4.2 / uDensScale);
+          vec3 N = normalize(vec3(-g * 30.0, 1.0));
+          vec3 V = vec3(0.0, 0.0, 1.0);
+          vec3 L1 = normalize(vec3(-0.48, 0.62, 0.62));
+          vec3 H = normalize(L1 + V);
+          float nh = clamp(dot(N, H), 0.0, 1.0);
+          float specHot = pow(nh, 120.0);
+          float specSoft = pow(nh, 16.0);
+          float rim = clamp(1.0 - N.z, 0.0, 1.0);
+          float fres = pow(rim, 2.0);
+          float fresSoft = pow(rim, 1.1);
+          float lightFacing = clamp(dot(N.xy, L1.xy) * 1.3 + 0.35, 0.0, 1.0);
+          float litEdge = smoothstep(0.4, 0.93, lightFacing);
+          float litSide = smoothstep(0.34, 0.88, lightFacing);
+          float shadeSide = smoothstep(0.34, 0.88, 1.0 - lightFacing);
+
+          vec2 q = uv * uCss;
+          float ca = sin(q.x * 0.052 + sin(q.y * 0.043 + uTime * 1.5) * 2.3 + uTime * 1.1);
+          float cb = sin(q.y * 0.047 - sin(q.x * 0.037 - uTime * 1.2) * 2.1 - uTime * 0.9);
+          float caustic = pow(clamp(ca * cb * 0.8 + 0.24, 0.0, 1.0), 4.5);
+
+          /* curved-surface body light: translucent gloss band on the lit flank
+             and violet caustic shimmer on the shadow flank — center stays clear */
+          float surface = smoothstep(ISO + 0.002, ISO + 0.035, d) * fresSoft;
+          float bodyLitA = surface * litSide * (0.2 + 0.22 * caustic);
+          float bodyShadeA = surface * shadeSide * (0.08 + 0.18 * caustic);
+          float litGlowA = litGlow * (0.2 + 0.17 * caustic);
+          float shadeGlowA = shadeGlow * (0.11 + 0.19 * caustic);
+
+          /* soft luminous halo just outside the rim so water reads on black */
+          float halo = (1.0 - smoothstep(ISO - 0.02, ISO + 0.008, d)) *
+                       smoothstep(ISO - 0.15, ISO - 0.012, d);
+          float haloA = halo * (0.05 + 0.09 * litSide + 0.03 * shadeSide);
+
+          float fresCol = fres * (0.42 + 0.58 * lightFacing);
+          float rimA = shellSoft * (0.07 + 0.17 * fresCol);
+          float rimWhiteA = shell * litEdge * (0.55 + 0.5 * fresCol);
+          float specA = shell * (specHot * 1.2 + specSoft * 0.55);
+          float sheenA = sheen * (0.42 + 0.55 * fresCol);
+          float causticA = shell * caustic * 0.06 +
+                           bounce * (0.4 + 0.46 * caustic) * (0.55 + 0.45 * (1.0 - lightFacing));
+          float alphaRaw = rimA + rimWhiteA + specA + sheenA + causticA +
+                           bodyLitA + bodyShadeA + litGlowA + shadeGlowA + haloA;
+          float alpha = clamp(alphaRaw, 0.0, 0.96);
+
+          /* keep premultiplied colour within alpha so nothing paints as an
+             opaque body over the page */
+          vec3 premul = vec3(0.72, 0.88, 1.0) * (rimA * (0.75 + 0.25 * fresCol));
+          premul += vec3(1.0, 0.99, 0.97) * (rimWhiteA * 0.96 + specA);
+          premul += vec3(0.97, 0.99, 1.0) * sheenA;
+          premul += vec3(0.72, 0.64, 1.0) * causticA;
+          premul += vec3(0.64, 0.87, 1.0) * (bodyLitA + litGlowA);
+          premul += vec3(0.52, 0.56, 1.0) * (bodyShadeA + shadeGlowA);
+          premul += vec3(0.64, 0.86, 1.0) * haloA;
+          premul = min(premul, vec3(alpha));
+
+          float n = hash(gl_FragCoord.xy + uTime * 31.0) - 0.5;
+          premul += n * 0.0015 * alpha;
+          gl_FragColor = vec4(premul, alpha);
+        }
+      `;
+
+      function fluidCompile(gl, type, src) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      }
+      function fluidLink(gl, vsSrc, fsSrc) {
+        const vs = fluidCompile(gl, gl.VERTEX_SHADER, vsSrc);
+        const fs = fluidCompile(gl, gl.FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) return null;
+        const p = gl.createProgram();
+        gl.attachShader(p, vs);
+        gl.attachShader(p, fs);
+        gl.linkProgram(p);
+        gl.deleteShader(vs); gl.deleteShader(fs);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { gl.deleteProgram(p); return null; }
+        return p;
+      }
+
+      function initFluid() {
+        if (fluidFailed) return false;
+        const gl = fluid.getContext('webgl', {
+          alpha: true, premultipliedAlpha: true, antialias: false,
+          depth: false, stencil: false, powerPreference: 'high-performance'
+        });
+        if (!gl) { fluidFailed = true; return false; }
+        const densityProg = fluidLink(gl, FLUID_DENSITY_VS, FLUID_DENSITY_FS);
+        const shadeProg = fluidLink(gl, FLUID_SHADE_VS, FLUID_SHADE_FS);
+        if (!densityProg || !shadeProg) { fluidFailed = true; return false; }
+        const pointBuf = gl.createBuffer();
+        const quadBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        const densTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, densTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const densFbo = gl.createFramebuffer();
+        fluidGl = {
+          gl, densityProg, shadeProg, pointBuf, quadBuf, densTex, densFbo,
+          aPos: gl.getAttribLocation(densityProg, 'aPos'),
+          aSize: gl.getAttribLocation(densityProg, 'aSize'),
+          dView: gl.getUniformLocation(densityProg, 'uView'),
+          dRes: gl.getUniformLocation(densityProg, 'uRes'),
+          dGain: gl.getUniformLocation(densityProg, 'uGain'),
+          sClip: gl.getAttribLocation(shadeProg, 'aClip'),
+          sDensity: gl.getUniformLocation(shadeProg, 'uDensity'),
+          sRes: gl.getUniformLocation(shadeProg, 'uRes'),
+          sCss: gl.getUniformLocation(shadeProg, 'uCss'),
+          sDensScale: gl.getUniformLocation(shadeProg, 'uDensScale'),
+          sTime: gl.getUniformLocation(shadeProg, 'uTime'),
+          data: new Float32Array(220 * 3),
+          dw: 0, dh: 0, fw: 0, fh: 0
+        };
+        fluid.addEventListener('webglcontextlost', (e) => {
+          e.preventDefault();
+          fluidGl = null;
+          fluidFailed = true;
+          fluid.hidden = true;
+        });
+        return true;
+      }
+
+      function resizeFluid() {
+        if (!fluidGl && !initFluid()) return;
+        const f = fluidGl, gl = f.gl;
+        const fdpr = Math.min(window.devicePixelRatio || 1, 2);
+        f.fw = Math.max(1, Math.round(W * fdpr));
+        f.fh = Math.max(1, Math.round(H * fdpr));
+        f.dw = Math.max(1, Math.round(W * clamp(3200 / Math.max(W, 1), 1.25, 2)));
+        f.dh = Math.max(1, Math.round(H * clamp(3200 / Math.max(W, 1), 1.25, 2)));
+        fluid.width = f.fw; fluid.height = f.fh;
+        fluid.style.width = W + 'px'; fluid.style.height = H + 'px';
+        gl.bindTexture(gl.TEXTURE_2D, f.densTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, f.dw, f.dh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f.densFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, f.densTex, 0);
+        gl.viewport(0, 0, f.dw, f.dh);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, f.fw, f.fh);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+
+      function renderFluid(now) {
+        if (!fluidGl) return false;
+        const f = fluidGl, gl = f.gl;
+        const count = Math.min(particles.length, 220);
+        if (!count) return false;
+        const data = f.data;
+        for (let i = 0; i < count; i++) {
+          const p = particles[i];
+          data[i * 3] = p.x;
+          data[i * 3 + 1] = p.y;
+          data[i * 3 + 2] = p.r * 9.6;
+        }
+
+        /* pass 1: additive particle kernels -> scalar density field */
+        gl.bindFramebuffer(gl.FRAMEBUFFER, f.densFbo);
+        gl.viewport(0, 0, f.dw, f.dh);
+        gl.disable(gl.DEPTH_TEST);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.useProgram(f.densityProg);
+        gl.uniform2f(f.dView, W, H);
+        gl.uniform2f(f.dRes, f.dw, f.dh);
+        gl.uniform1f(f.dGain, .62);
+        gl.bindBuffer(gl.ARRAY_BUFFER, f.pointBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, count * 3), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(f.aPos);
+        gl.vertexAttribPointer(f.aPos, 2, gl.FLOAT, false, 12, 0);
+        gl.enableVertexAttribArray(f.aSize);
+        gl.vertexAttribPointer(f.aSize, 1, gl.FLOAT, false, 12, 8);
+        gl.drawArrays(gl.POINTS, 0, count);
+        gl.disableVertexAttribArray(f.aPos);
+        gl.disableVertexAttribArray(f.aSize);
+
+        /* pass 2: shade the iso-surface */
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, f.fw, f.fh);
+        gl.disable(gl.BLEND);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(f.shadeProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, f.densTex);
+        gl.uniform1i(f.sDensity, 0);
+        gl.uniform2f(f.sRes, f.dw, f.dh);
+        gl.uniform2f(f.sCss, W, H);
+        gl.uniform1f(f.sDensScale, clamp(3200 / Math.max(W, 1), 1.25, 2));
+        gl.uniform1f(f.sTime, now / 1000);
+        gl.bindBuffer(gl.ARRAY_BUFFER, f.quadBuf);
+        gl.enableVertexAttribArray(f.sClip);
+        gl.vertexAttribPointer(f.sClip, 2, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.disableVertexAttribArray(f.sClip);
+        return !gl.isContextLost();
+      }
+
+      function findGrabTarget(mx, my) {
         if (!anim) {
-          const l = nearestLetter(e.clientX, e.clientY);
-          if (l) { drag = l; l.held = true; l.thrown = false; }
+          const l = nearestLetter(mx, my);
+          if (l) return { type: 'letter', obj: l };
         }
-        if (!drag) {
-          const p = nearestPetal(e.clientX, e.clientY);
-          if (p) { drag = p; p.thrown = true; }
-        }
-        if (!drag) return;
-        pointer.x = e.clientX; pointer.y = e.clientY;
+        const p = nearestPetal(mx, my);
+        if (p) return { type: 'petal', obj: p };
+        return null;
+      }
+
+      function beginDrag(target, mx, my) {
+        if (!target || drag || drop.state === 'attached' || drop.state === 'flying') return;
+        pendingDrag = null;
+        cancelHold();
+        drag = target.obj;
+        if (target.type === 'letter') { target.obj.held = true; target.obj.thrown = false; }
+        else target.obj.thrown = true;
+        if (mx !== undefined) { pointer.x = mx; pointer.y = my; }
         blockClick = true;
         document.body.style.cursor = 'grabbing';
-        e.preventDefault();
-      });
+        document.documentElement.classList.add('no-select');
+      }
+
+      function startHold(e) {
+        if (reduced || drop.state !== 'idle' || e.pointerType === 'touch') return;
+        if (e.button !== 0 || e.ctrlKey || e.metaKey) return;
+        const t = e.target;
+        if (t && t.closest && t.closest('.name-menu')) return;
+        const now = performance.now();
+        drop.state = 'holding';
+        drop.t0 = now; drop.lastT = now;
+        drop.pointerDown = true;
+        drop.startX = drop.anchorX = pointer.x = e.clientX;
+        drop.startY = drop.anchorY = pointer.y = e.clientY;
+        drop.lastPX = e.clientX; drop.lastPY = e.clientY;
+        drop.pSpeed = 0; drop.pvx = 0; drop.pvy = 0; drop.rawVx = 0; drop.rawVy = 0;
+      }
+
+      function cancelHold() {
+        if (drop.state === 'holding') {
+          drop.state = 'idle';
+          drop.pointerDown = false;
+        }
+      }
+
+      function activateDrop(now) {
+        if (drop.state !== 'holding') return;
+        pendingDrag = null;
+        drop.state = 'attached';
+        drop.growStart = now; drop.lastT = now;
+        drop.r = 0; drop.rDraw = 0;
+        drop.wob = 0; drop.wobV = 0;
+        drop.wall = 0; drop.wallWob = 0; drop.wallWobV = 0;
+        drop.wallTether = false; drop.wallPeelX = 0;
+        drop.stickCool = 0; drop.snapCool = 0; drop.grab = null;
+        drop.anchorX = pointer.x; drop.anchorY = pointer.y;
+        drop.lastPX = pointer.x; drop.lastPY = pointer.y;
+        drop.pSpeed = 0; drop.pvx = 0; drop.pvy = 0; drop.rawVx = 0; drop.rawVy = 0;
+        drop.bx = pointer.x;
+        drop.by = pointer.y + neckRest(0) + HANG_G / SPRING_K;
+        drop.vx = 0; drop.vy = 0;
+        blockClick = true;
+        document.documentElement.classList.add('drop-active');
+        buildLens();
+      }
+
+      function buildLens() {
+        const scrollY = window.scrollY;
+        drop.scrollY = scrollY;
+        const bg = getComputedStyle(document.body).backgroundColor;
+        stageEl.style.background = bg && bg !== 'rgba(0, 0, 0, 0)' ? bg : '#0a0a0c';
+        sourceEl.replaceChildren();
+        sourceEl.style.width = document.documentElement.clientWidth + 'px';
+
+        const mirror = document.createElement('canvas');
+        mirror.className = 'drop-mirror';
+        mirror.width = c.width; mirror.height = c.height;
+        mirror.style.width = W + 'px';
+        mirror.style.height = H + 'px';
+        mirror.style.top = scrollY + 'px';
+        sourceEl.append(mirror);
+        drop.mirror = mirror;
+        drop.mctx = mirror.getContext('2d');
+
+        drop.iframes = [];
+        const page = document.querySelector('main.wrap');
+        if (page) {
+          const clone = page.cloneNode(true);
+          const srcFrames = page.querySelectorAll('iframe');
+          clone.querySelectorAll('iframe').forEach((frame, i) => {
+            const src = frame.getAttribute('src');
+            if (src && !frame.hasAttribute('srcdoc') && srcFrames[i]) {
+              const rect = srcFrames[i].getBoundingClientRect();
+              drop.iframes.push({ el: frame, src, rect, loaded: false });
+              frame.removeAttribute('src');
+            } else if (!frame.hasAttribute('srcdoc')) {
+              frame.removeAttribute('src');
+            }
+          });
+          const srcCanvas = page.querySelectorAll('canvas');
+          clone.querySelectorAll('canvas').forEach((dst, i) => {
+            const src = srcCanvas[i];
+            if (!src) return;
+            dst.width = src.width; dst.height = src.height;
+            try { dst.getContext('2d').drawImage(src, 0, 0); } catch (err) {}
+          });
+          clone.style.position = 'relative';
+          clone.style.zIndex = '1';
+          sourceEl.append(clone);
+        }
+        lensEl.hidden = false;
+        lensEl.style.opacity = '1';
+      }
+
+      function hideLens() {
+        lensEl.hidden = true;
+        lensEl.style.opacity = '';
+        stageEl.style.clipPath = '';
+        stageEl.style.webkitClipPath = '';
+        sourceEl.replaceChildren();
+        drop.mirror = null; drop.mctx = null; drop.iframes = [];
+      }
+
+      function resetDropVisuals() {
+        hideLens();
+        beads = [];
+        particles = [];
+        fx.hidden = true;
+        fxCtx.clearRect(0, 0, W, H);
+        goo.hidden = true;
+        gooCtx.clearRect(0, 0, W, H);
+        fluid.hidden = true;
+      }
+
+      function abortDrop(force) {
+        if (!force && drop.state === 'idle' && lensEl.hidden) return;
+        drop.state = 'idle';
+        drop.pointerDown = false;
+        drop.wall = 0; drop.wallTether = false; drop.wallPeelX = 0;
+        drop.stickCool = 0; drop.snapCool = 0; drop.grab = null;
+        resetDropVisuals();
+        document.documentElement.classList.remove('drop-active', 'no-select');
+      }
+
+      function spawnBeads(x, y, count) {
+        for (let i = 0; i < count; i++) {
+          beads.push({
+            x: x + (Math.random() - .5) * 8,
+            y: y + (Math.random() - .5) * 8,
+            vx: (Math.random() - .5) * 170 + drop.vx * .16,
+            vy: -30 - Math.random() * 130 + drop.vy * .12,
+            r: 1.3 + Math.random() * 2.4,
+            t: 0, ttl: .32 + Math.random() * .26
+          });
+        }
+        if (beads.length > 14) beads.splice(0, beads.length - 14);
+      }
+
+      function stepBeads(dt) {
+        if (!beads.length) return;
+        for (const b of beads) {
+          b.t += dt;
+          b.vy += 1250 * dt;
+          b.x += b.vx * dt; b.y += b.vy * dt;
+          if (b.y > H - b.r) { b.y = H - b.r; b.vy *= -.25; }
+        }
+        beads = beads.filter(b => b.t < b.ttl);
+      }
+
+      /* directional splash on any boundary: the impact normal is the spray
+         axis (up from the floor, down from the ceiling, into the room from a
+         wall) and the tangent carries the drop's incoming sideways momentum,
+         so the sheet spreads along the surface and forward in the travel
+         direction like a real droplet bursting on contact. */
+      function splashDrop(surface, cx, cy, vx, vy, r) {
+        const floor = H - 2;
+        const bottom = surface === 'floor', top = surface === 'ceiling';
+        const left = surface === 'left', right = surface === 'right';
+        let nx = 0, ny = 0, tx = 1, ty = 0, vn = 0, vt = 0;
+        if (bottom) { ny = -1; vn = Math.max(0, vy); vt = vx; }
+        else if (top) { ny = 1; vn = Math.max(0, -vy); vt = vx; }
+        else if (left) { nx = 1; tx = 0; ty = 1; vn = Math.max(0, -vx); vt = vy; }
+        else { nx = -1; tx = 0; ty = 1; vn = Math.max(0, vx); vt = vy; }
+
+        let ox, oy;
+        if (bottom) { ox = clamp(cx, 0, W); oy = floor; }
+        else if (top) { ox = clamp(cx, 0, W); oy = 0; }
+        else if (left) { ox = 0; oy = clamp(cy, 0, floor); }
+        else { ox = W; oy = clamp(cy, 0, floor); }
+
+        const power = clamp((vn + Math.abs(vt) * .35) / 1000 + .1, .35, 1.7);
+        const n = Math.round(clamp(r * r / 20 * (.72 + .24 * power), 24, 196));
+        const eject = Math.round(n * .52);
+        const tCarry = vt * .34;
+        const nCarry = Math.min(vn, 1900) * .16;
+        const bias = clamp(vt / (Math.abs(vt) + 750), -.32, .32);
+        for (let i = 0; i < n; i++) {
+          let px, py, pvx, pvy, pr;
+          if (i < eject) {
+            /* crown: droplets thrown out in a fan above the surface, faster
+               and more forward-biased with impact speed */
+            const side = Math.random() < .5 + bias ? 1 : -1;
+            const elev = .06 + Math.random() * 1.24;
+            const sp = (170 + 480 * power) * (.3 + Math.random() * .7);
+            const dirx = tx * side * Math.cos(elev) + nx * Math.sin(elev);
+            const diry = ty * side * Math.cos(elev) + ny * Math.sin(elev);
+            const toff = (Math.random() - .5) * r * 1.05;
+            const noff = 3 + Math.random() * 9;
+            px = ox + tx * toff + nx * noff;
+            py = oy + ty * toff + ny * noff;
+            pvx = dirx * sp + tx * (tCarry + (Math.random() - .5) * 50) +
+              nx * nCarry * Math.random();
+            pvy = diry * sp + ty * (tCarry + (Math.random() - .5) * 50) +
+              ny * nCarry * Math.random();
+            pr = 2.2 + Math.random() * 2.4;
+          } else {
+            /* flattened remains on the surface spreading tangentially */
+            const ang = Math.random() * TAU;
+            const rad = Math.sqrt(Math.random()) * r * 1.03;
+            const toff = Math.cos(ang) * rad;
+            const noff = 3 + Math.abs(Math.sin(ang)) * rad * .2;
+            px = ox + tx * toff + nx * noff;
+            py = oy + ty * toff + ny * noff;
+            const outSp = Math.abs(Math.sin(ang)) * (36 + Math.random() * 82) * power;
+            const tangSp = Math.cos(ang) * (48 + Math.random() * 140) * (.7 + .3 * power) +
+              tCarry * .7 + (Math.random() - .5) * 40;
+            pvx = tx * tangSp + nx * (outSp + nCarry * .4);
+            pvy = ty * tangSp + ny * (outSp + nCarry * .4);
+            pr = 2.7 + Math.random() * 2.2;
+          }
+          px = clamp(px, pr, Math.max(pr, W - pr));
+          py = clamp(py, pr, Math.max(pr, floor - pr));
+          particles.push({ x: px, y: py, vx: pvx, vy: pvy, r: pr, draining: false, t: 0 });
+        }
+        if (particles.length > 220) particles.splice(0, particles.length - 220);
+      }
+
+      function burstDrop(surface, cx, cy, vx, vy, r) {
+        hideLens();
+        drop.state = 'idle';
+        drop.pointerDown = false;
+        drop.grab = null;
+        drop.wall = 0; drop.wallTether = false; drop.wallPeelX = 0;
+        drop.wallWob = 0; drop.wallWobV = 0;
+        drop.wob = 0; drop.wobV = 0;
+        drop.pvx = 0; drop.pvy = 0; drop.vx = 0; drop.vy = 0;
+        drop.stickCool = 0; drop.snapCool = 0;
+        beads = [];
+        splashDrop(surface, cx, cy, vx, vy, r);
+      }
+
+      function detachDrop(mode) {
+        if (drop.state !== 'attached') return;
+        const held = pointerShape();
+        drop.bx = held.bx; drop.by = held.by;
+        const mx = lerp(drop.anchorX, drop.bx, .32);
+        const my = lerp(drop.anchorY, drop.by, .32);
+        spawnBeads(mx, my, mode === 'snap' ? 5 : 3);
+        drop.state = 'flying';
+        if (mode === 'snap') {
+          /* release the stored momentum: body speed plus the flick of the cursor */
+          drop.vx = drop.vx * .5 + drop.pvx * .95 + drop.rawVx * .15;
+          drop.vy = drop.vy * .5 + drop.pvy * .95 + drop.rawVy * .15;
+        } else {
+          drop.vx = drop.vx + drop.pvx * .28;
+          drop.vy = drop.vy + drop.pvy * .28;
+        }
+        drop.vx = clamp(drop.vx, -3200, 3200);
+        drop.vy = clamp(drop.vy, -3200, 3200);
+        drop.rDraw = drop.r;
+      }
+
+      function pushCubic(pts, x0, y0, c1x, c1y, c2x, c2y, x1, y1, steps, includeStart, includeEnd) {
+        const start = includeStart ? 0 : 1;
+        const end = includeEnd ? steps : steps - 1;
+        for (let i = start; i <= end; i++) {
+          const t = i / steps, it = 1 - t;
+          const a = it * it * it, b = 3 * it * it * t, c = 3 * it * t * t, d = t * t * t;
+          pts.push({ x: a * x0 + b * c1x + c * c2x + d * x1, y: a * y0 + b * c1y + c * c2y + d * y1 });
+        }
+      }
+
+      function polygonArea(pts) {
+        let a = 0;
+        for (let i = 0, n = pts.length; i < n; i++) {
+          const p = pts[i], q = pts[(i + 1) % n];
+          a += p.x * q.y - q.x * p.y;
+        }
+        return a * .5;
+      }
+
+      function polygonCentroid(pts, fallbackX, fallbackY) {
+        let a = 0, cx = 0, cy = 0;
+        for (let i = 0, n = pts.length; i < n; i++) {
+          const p = pts[i], q = pts[(i + 1) % n];
+          const cr = p.x * q.y - q.x * p.y;
+          a += cr;
+          cx += (p.x + q.x) * cr;
+          cy += (p.y + q.y) * cr;
+        }
+        if (Math.abs(a) < 1e-3) return { x: fallbackX, y: fallbackY };
+        return { x: cx / (3 * a), y: cy / (3 * a) };
+      }
+
+      function resampleClosed(raw, count) {
+        const n = raw.length, seg = new Array(n);
+        let total = 0;
+        for (let i = 0; i < n; i++) {
+          const p = raw[i], q = raw[(i + 1) % n];
+          const d = Math.hypot(q.x - p.x, q.y - p.y);
+          seg[i] = d; total += d;
+        }
+        const step = total / count;
+        const out = new Array(count);
+        if (total < 1e-6) {
+          for (let j = 0; j < count; j++) out[j] = { x: raw[0].x, y: raw[0].y };
+          return out;
+        }
+        let si = 0, acc = 0;
+        for (let j = 0; j < count; j++) {
+          const target = j * step;
+          while (si < n - 1 && acc + seg[si] < target) { acc += seg[si]; si++; }
+          const p = raw[si], q = raw[(si + 1) % n];
+          const t = seg[si] > 1e-9 ? (target - acc) / seg[si] : 0;
+          out[j] = { x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t };
+        }
+        return out;
+      }
+
+      /* Relax the outline as a tensioned liquid ring: neighbour-coupled
+         Laplacian smoothing removes kinks, shoelace area pressure keeps the
+         volume so wall contact bulges the free side, and wall penetration is
+         pushed back softly rather than clamped point by point. */
+      function relaxRing(raw, margin) {
+        const count = 128;
+        let pts = resampleClosed(raw, count);
+        const target = Math.abs(polygonArea(pts));
+        const SMOOTH = .42, PRESSURE = .9, GIVE = .72;
+        for (let pass = 0; pass < 4; pass++) {
+          const smooth = new Array(count);
+          for (let i = 0; i < count; i++) {
+            const p = pts[i], a = pts[(i + count - 1) % count], b = pts[(i + 1) % count];
+            smooth[i] = {
+              x: p.x + ((a.x + b.x) * .5 - p.x) * SMOOTH,
+              y: p.y + ((a.y + b.y) * .5 - p.y) * SMOOTH
+            };
+          }
+          pts = smooth;
+
+          const area = polygonArea(pts);
+          const abs = Math.abs(area);
+          if (Math.abs(target - abs) > .02) {
+            let perim = 0;
+            for (let i = 0; i < count; i++) {
+              const p = pts[i], q = pts[(i + 1) % count];
+              perim += Math.hypot(q.x - p.x, q.y - p.y);
+            }
+            const h = clamp((target - abs) / Math.max(perim, 1), -3, 3) * PRESSURE;
+            const sign = area >= 0 ? 1 : -1;
+            const pushed = new Array(count);
+            for (let i = 0; i < count; i++) {
+              const p = pts[i], a = pts[(i + count - 1) % count], b = pts[(i + 1) % count];
+              let nx = (b.y - a.y) * sign, ny = -(b.x - a.x) * sign;
+              const nl = Math.hypot(nx, ny) || 1;
+              pushed[i] = { x: p.x + nx / nl * h, y: p.y + ny / nl * h };
+            }
+            pts = pushed;
+          }
+
+          for (let i = 0; i < count; i++) {
+            const p = pts[i];
+            if (p.x < margin) p.x += (margin - p.x) * GIVE;
+            else if (p.x > W - margin) p.x += (W - margin - p.x) * GIVE;
+            if (p.y < margin) p.y += (margin - p.y) * GIVE;
+            else if (p.y > H - margin) p.y += (H - margin - p.y) * GIVE;
+          }
+        }
+        for (let i = 0; i < count; i++) {
+          const p = pts[i];
+          p.x = clamp(p.x, margin, Math.max(margin, W - margin));
+          p.y = clamp(p.y, margin, Math.max(margin, H - margin));
+        }
+        return pts;
+      }
+
+      /* a drop clinging to a vertical pane: flattened contact on the wall side,
+         tail hugging the pane above, bulb bulging out and slightly lagging as
+         it rolls, like a drop sliding down a window */
+      function stuckGeom() {
+        const r = Math.max(drop.rDraw || drop.r, .01);
+        const side = drop.wall < 0 ? -1 : 1;
+        const wallX = side < 0 ? WALL_MARGIN : W - WALL_MARGIN;
+        const into = -side;
+        const slide = clamp(drop.vy / 1500, 0, 1);
+        const s = clamp(slide * .24 + drop.wallWob, -.12, .44);
+        let bx = wallX + into * r * .72;
+        const by = drop.by;
+        let tipX = wallX + into * r * .14;
+        if (drop.wallTether) {
+          /* lean the tail toward the cursor as it pulls away, so peeling feels
+             responsive before the drop actually lets go of the pane */
+          const base = r * .55;
+          const span = Math.max(8, drop.wallPeelX - base - 6);
+          const pull = clamp((wallAway(pointer.x) - base) / span, 0, 1);
+          const lean = pull * pull * (3 - 2 * pull);
+          tipX += into * r * .34 * lean;
+          bx += into * r * .10 * lean;
+        }
+        const tipY = by - r * (1.46 + s);
+        let ux = bx - tipX, uy = by - tipY;
+        const d = Math.hypot(ux, uy) || 1;
+        ux /= d; uy /= d;
+        const ra = r * 1.04, rb = r * 1.02;
+        const e1x = ra * ux, e1y = ra * uy;
+        const e2x = rb * uy, e2y = -rb * ux;
+        return {
+          r, side, wallX, into, bx, by, tipX, tipY, ux, uy,
+          e1x, e1y, e2x, e2y, bottom: by + e1y, top: tipY
+        };
+      }
+
+      function wallAway(x) {
+        const wallX = drop.wall < 0 ? WALL_MARGIN : W - WALL_MARGIN;
+        return drop.wall < 0 ? x - wallX : wallX - x;
+      }
+
+      function stickToWall(side, fromAttached, now) {
+        const r = Math.max(drop.r, drop.rDraw || 0, .01);
+        drop.r = r;
+        drop.rDraw = r;
+        drop.state = 'stuck';
+        drop.wall = side < 0 ? -1 : 1;
+        const carry = fromAttached ? 0 : clamp(drop.vy, 0, WALL_MAX_V);
+        drop.vx = 0; drop.vy = carry;
+        const floor = H - 2;
+        const minBy = r * 1.52 + WALL_MARGIN;
+        const maxBy = Math.max(minBy, floor - r * .98);
+        drop.by = clamp(drop.by, minBy, maxBy);
+        drop.wallWob = 0;
+        drop.wallWobV = fromAttached ? 0 : .9;
+        /* a drop coming from the cursor stays tethered: it can be guided along
+           the pane, peeled off by moving away, or released to roll down */
+        drop.wallTether = fromAttached;
+        drop.wallTetherY = drop.by - pointer.y;
+        drop.wallPeelX = fromAttached ? r * .86 + 18 : 0;
+        drop.stickCool = 0;
+        drop.snapCool = 0;
+        drop.grab = null;
+        if (!fromAttached) drop.growStart = 0;
+      }
+
+      function peelFromWall(now) {
+        if (drop.state !== 'stuck') return;
+        const g = stuckGeom();
+        drop.state = 'attached';
+        drop.wall = 0; drop.wallTether = false; drop.wallPeelX = 0;
+        drop.wallWob = 0; drop.wallWobV = 0;
+        drop.wob = 0; drop.wobV = 0;
+        drop.anchorX = pointer.x; drop.anchorY = pointer.y;
+        drop.lastPX = pointer.x; drop.lastPY = pointer.y;
+        /* keep the bulb where it is so peeling lifts it off smoothly instead
+           of teleporting it under the cursor */
+        drop.bx = g.bx; drop.by = g.by;
+        drop.vx = clamp((pointer.x - g.bx) * 3.2, -700, 700);
+        drop.vy = clamp(drop.vy, -300, 300);
+        drop.pvx = 0; drop.pvy = 0; drop.rawVx = 0; drop.rawVy = 0; drop.pSpeed = 0;
+        drop.rDraw = drop.r;
+        drop.stickCool = .35;
+        drop.snapCool = .55;
+        drop.grab = null;
+        drop.growStart = now - GROW_MS;
+        drop.pointerDown = false;
+        document.body.style.cursor = '';
+        spawnBeads(g.wallX + g.into * 5, g.by, 2);
+      }
+
+      function dropFromWall(now) {
+        if (drop.state !== 'stuck') return;
+        const g = stuckGeom();
+        const r = g.r;
+        drop.state = 'flying';
+        drop.bx = clamp(g.wallX + g.into * (r + 2), r, Math.max(r, W - r));
+        drop.by = g.by;
+        drop.vx = g.into * 150;
+        drop.vy = clamp(drop.vy * .35 + 90, 90, 360);
+        drop.rDraw = drop.r;
+        drop.wall = 0; drop.wallTether = false; drop.wallPeelX = 0;
+        drop.wallWob = 0; drop.wallWobV = 0;
+        drop.wob = 0; drop.wobV = 0;
+        drop.stickCool = .3;
+        drop.grab = null;
+        spawnBeads(g.wallX + g.into * 5, g.by, 2);
+      }
+
+      function pointerShape() {
+        const r = Math.max(drop.rDraw, .01);
+        if (drop.state === 'stuck') {
+          const sg = stuckGeom();
+          const TAPER_W = .86;
+          const oE2x = sg.e2x * TAPER_W, oE2y = sg.e2y * TAPER_W;
+          const raw = [];
+          const sideN = 40;
+          raw.push({ x: sg.tipX, y: sg.tipY });
+          for (let i = 1; i <= sideN; i++) {
+            const s = i / sideN, w = Math.sin(Math.PI * .5 * s);
+            const mx = sg.tipX + (sg.bx - sg.tipX) * s;
+            const my = sg.tipY + (sg.by - sg.tipY) * s;
+            raw.push({ x: mx - oE2x * w, y: my - oE2y * w });
+          }
+          const arcN = 56;
+          for (let i = 1; i <= arcN; i++) {
+            const th = Math.PI * 1.5 + Math.PI * i / arcN;
+            const c = Math.cos(th), s = Math.sin(th);
+            raw.push({ x: sg.bx + c * sg.e1x + s * oE2x, y: sg.by + c * sg.e1y + s * oE2y });
+          }
+          for (let i = sideN - 1; i >= 1; i--) {
+            const s = i / sideN, w = Math.sin(Math.PI * .5 * s);
+            const mx = sg.tipX + (sg.bx - sg.tipX) * s;
+            const my = sg.tipY + (sg.by - sg.tipY) * s;
+            raw.push({ x: mx + oE2x * w, y: my + oE2y * w });
+          }
+          const pts = relaxRing(raw, WALL_MARGIN);
+          const centroid = polygonCentroid(pts, sg.bx, sg.by);
+          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+          for (const p of pts) {
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+          }
+          return {
+            mode: 'drop', ax: sg.tipX, ay: sg.tipY, bx: sg.bx, by: sg.by,
+            cx: centroid.x, cy: centroid.y, r,
+            ra: Math.hypot(sg.e1x, sg.e1y), rb: Math.hypot(oE2x, oE2y),
+            rot: Math.atan2(sg.e1y, sg.e1x), ux: sg.ux, uy: sg.uy,
+            d: Math.hypot(sg.bx - sg.tipX, sg.by - sg.tipY),
+            e1x: sg.e1x, e1y: sg.e1y, e2x: oE2x, e2y: oE2y,
+            ex: Math.max(sg.bx - minX, maxX - sg.bx), ey: Math.max(sg.by - minY, maxY - sg.by),
+            pts, minX, maxX, minY, maxY
+          };
+        }
+        if (drop.state !== 'attached') {
+          const bx = drop.bx, by = drop.by;
+          return {
+            mode: 'circle', ax: bx, ay: by - r, bx, by, cx: bx, cy: by,
+            r, ra: r, rb: r, rot: 0, ux: 0, uy: 1, d: r,
+            e1x: 0, e1y: r, e2x: r, e2y: 0, ex: r, ey: r, pts: null,
+            minX: bx - r, maxX: bx + r, minY: by - r, maxY: by + r
+          };
+        }
+        const ax = clamp(drop.anchorX, 0, W), ay = clamp(drop.anchorY, 0, H);
+        const rawBx = drop.bx, rawBy = drop.by;
+        const wob = drop.wob;
+        const raBase = r * (1 + wob);
+        const rbBase = r / Math.sqrt(1 + wob);
+        let dx = rawBx - ax, dy = rawBy - ay, d = Math.hypot(dx, dy);
+        let ux = 0, uy = 1;
+        if (d > .0001) { ux = dx / d; uy = dy / d; } else { d = .0001; }
+        let nx = uy, ny = -ux;
+
+        /* bulb ellipse basis: e1 runs along the neck, e2 across it */
+        let e1x = raBase * ux, e1y = raBase * uy;
+        let e2x = rbBase * nx, e2y = rbBase * ny;
+        const ex0 = Math.hypot(e1x, e2x), ey0 = Math.hypot(e1y, e2y);
+
+        /* how far the unconstrained drop pushes past each window edge;
+           at the top the cursor root itself is what presses against the frame */
+        const pushX = Math.max(0, ex0 - (rawBx - WALL_MARGIN), ex0 - (W - WALL_MARGIN - rawBx));
+        const pushY = Math.max(0, ey0 - (rawBy - WALL_MARGIN), ey0 - (H - WALL_MARGIN - rawBy), ey0 - (ay - WALL_MARGIN));
+        const txRaw = clamp(pushX / ex0, 0, 1), tyRaw = clamp(pushY / ey0, 0, 1);
+        /* ease the squash in so contact does not kink where a wall is first touched */
+        const tx = txRaw * txRaw * (3 - 2 * txRaw), ty = tyRaw * tyRaw * (3 - 2 * tyRaw);
+        let sx = 1, sy = 1;
+        if (tx > 0 || ty > 0) {
+          const fx = 1 - WALL_SQUASH * tx, fy = 1 - WALL_SQUASH * ty;
+          if (tx > 0 && ty > 0) {
+            const area = 1 / Math.sqrt(fx * fy);
+            sx = fx * area; sy = fy * area;
+          } else if (tx > 0) {
+            sx = fx; sy = 1 / fx;
+          } else {
+            sy = fy; sx = 1 / fy;
+          }
+        }
+
+        /* flatten against the window border, bulge along it, then re-aim the bulb from
+           the cursor at its fitted centre so the teardrop neck always leaves the root */
+        let bx = rawBx, by = rawBy, halfX = ex0, halfY = ey0;
+        for (let pass = 0; pass < 5; pass++) {
+          e1x = raBase * ux * sx; e1y = raBase * uy * sy;
+          e2x = rbBase * nx * sx; e2y = rbBase * ny * sy;
+          halfX = Math.hypot(e1x, e2x); halfY = Math.hypot(e1y, e2y);
+          const loX = WALL_MARGIN + halfX, hiX = W - WALL_MARGIN - halfX;
+          const loY = WALL_MARGIN + halfY, hiY = H - WALL_MARGIN - halfY;
+          const nbx = loX <= hiX ? clamp(rawBx, loX, hiX) : W * .5;
+          const nby = loY <= hiY ? clamp(rawBy, loY, hiY) : H * .5;
+          let ndx = nbx - ax, ndy = nby - ay, nd = Math.hypot(ndx, ndy);
+          let nux = 0, nuy = 1;
+          if (nd > .0001) { nux = ndx / nd; nuy = ndy / nd; }
+          const settled = Math.abs(nbx - bx) < .01 && Math.abs(nby - by) < .01 &&
+            Math.abs(nux - ux) < .00005 && Math.abs(nuy - uy) < .00005;
+          bx = nbx; by = nby; ux = nux; uy = nuy; d = Math.max(nd, .0001);
+          nx = uy; ny = -ux;
+          if (settled) break;
+        }
+        e1x = raBase * ux * sx; e1y = raBase * uy * sy;
+        e2x = rbBase * nx * sx; e2y = rbBase * ny * sy;
+        halfX = Math.hypot(e1x, e2x); halfY = Math.hypot(e1y, e2y);
+
+        /* classic teardrop silhouette: a smooth tapered cone from the cursor
+           apex down to the bulb's widest line, then an elliptical bulb base.
+           Width follows sin(pi/2 * s) so the flanks stay convex and meet the
+           bulb vertically without a neck crease; relaxRing softens the tip. */
+        const det = e1x * e2y - e1y * e2x;
+        let rho = Infinity;
+        if (Math.abs(det) > 1e-4) {
+          const adx = ax - bx, ady = ay - by;
+          const c1 = (adx * e2y - ady * e2x) / det;
+          const c2 = (e1x * ady - e1y * adx) / det;
+          rho = Math.hypot(c1, c2);
+        }
+        const anchorInside = rho < 1.04;
+        const TAPER_W = .86;
+        const raw = [];
+        let outE2x = e2x, outE2y = e2y;
+        if (anchorInside) {
+          const blobN = 96;
+          for (let i = 0; i < blobN; i++) {
+            const th = TAU * i / blobN, c = Math.cos(th), s = Math.sin(th);
+            raw.push({ x: bx + c * e1x + s * e2x, y: by + c * e1y + s * e2y });
+          }
+        } else {
+          outE2x = e2x * TAPER_W; outE2y = e2y * TAPER_W;
+          const sideN = 40;
+          raw.push({ x: ax, y: ay });
+          for (let i = 1; i <= sideN; i++) {
+            const s = i / sideN, w = Math.sin(Math.PI * .5 * s);
+            const mx = ax + (bx - ax) * s, my = ay + (by - ay) * s;
+            raw.push({ x: mx - outE2x * w, y: my - outE2y * w });
+          }
+          const arcN = 56;
+          for (let i = 1; i <= arcN; i++) {
+            const th = Math.PI * 1.5 + Math.PI * i / arcN;
+            const c = Math.cos(th), s = Math.sin(th);
+            raw.push({ x: bx + c * e1x + s * outE2x, y: by + c * e1y + s * outE2y });
+          }
+          for (let i = sideN - 1; i >= 1; i--) {
+            const s = i / sideN, w = Math.sin(Math.PI * .5 * s);
+            const mx = ax + (bx - ax) * s, my = ay + (by - ay) * s;
+            raw.push({ x: mx + outE2x * w, y: my + outE2y * w });
+          }
+        }
+
+        const pts = relaxRing(raw, WALL_MARGIN);
+        const centroid = polygonCentroid(pts, bx, by);
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        return {
+          mode: 'drop', ax, ay, bx, by, cx: centroid.x, cy: centroid.y,
+          r, ra: Math.hypot(e1x, e1y), rb: Math.hypot(outE2x, outE2y),
+          rot: Math.atan2(e1y, e1x), ux, uy, d,
+          e1x, e1y, e2x: outE2x, e2y: outE2y, ex: halfX, ey: halfY,
+          pts, minX, maxX, minY, maxY
+        };
+      }
+
+      function shapePath(g, ox, oy) {
+        const r = g.r;
+        const bx = g.bx - ox, by = g.by - oy;
+        if (g.mode === 'circle') {
+          return `M${fmt(bx - r)} ${fmt(by)}A${fmt(r)} ${fmt(r)} 0 1 0 ${fmt(bx + r)} ${fmt(by)}A${fmt(r)} ${fmt(r)} 0 1 0 ${fmt(bx - r)} ${fmt(by)}Z`;
+        }
+        let d = '';
+        for (let i = 0; i < g.pts.length; i++) {
+          const p = g.pts[i];
+          d += (i ? 'L' : 'M') + fmt(p.x - ox) + ' ' + fmt(p.y - oy);
+        }
+        return d + 'Z';
+      }
+
+      function stepParticles(dt) {
+        if (!particles.length) return;
+        const passes = Math.max(1, Math.ceil(dt / .017));
+        const h = dt / passes;
+        for (let pass = 0; pass < passes; pass++) {
+          const floor = H - 2, xc = W * .5;
+          for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.t += h;
+            if (p.t > 8) { particles.splice(i, 1); continue; }
+            if (p.draining) {
+              p.vx += ((xc - p.x) * 28 - p.vx * 9) * h;
+              p.vy += ((floor - 3 - p.y) * 24 - p.vy * 9) * h;
+              p.x += p.vx * h; p.y += p.vy * h;
+              p.r *= Math.exp(-8.5 * h);
+              if (p.r < .5) particles.splice(i, 1);
+              continue;
+            }
+            p.vy += P_G * h;
+            p.vx *= Math.exp(-.15 * h);
+            p.vy *= Math.exp(-.04 * h);
+            const onFloor = p.y + p.r >= floor - 1.5;
+            if (onFloor) {
+              p.vx += (xc - p.x) * DRAIN_PULL * h;
+              p.vx *= Math.exp(-DRAIN_FRICTION * h);
+            }
+            p.x += p.vx * h; p.y += p.vy * h;
+            if (p.x - p.r < 0) { p.x = p.r; if (p.vx < 0) p.vx *= -WALL_BOUNCE; }
+            else if (p.x + p.r > W) { p.x = W - p.r; if (p.vx > 0) p.vx *= -WALL_BOUNCE; }
+            if (p.y - p.r < 0) { p.y = p.r; if (p.vy < 0) p.vy *= -.35; }
+            if (p.y + p.r >= floor) {
+              p.y = floor - p.r;
+              p.vx *= Math.exp(-.5 * h);
+              if (p.vy > 60) p.vy = -p.vy * P_BOUNCE;
+              else p.vy = 0;
+            }
+            if (Math.abs(p.x - xc) < 20 && p.y + p.r >= floor - 6) {
+              p.draining = true;
+              p.vx *= .35; p.vy = 0;
+            }
+          }
+
+          for (let i = 0; i < particles.length; i++) {
+            const a = particles[i];
+            if (a.draining) continue;
+            for (let j = i + 1; j < particles.length; j++) {
+              const b = particles[j];
+              if (b.draining) continue;
+              const minD = (a.r + b.r) * .7;
+              let dx = b.x - a.x, dy = b.y - a.y;
+              const d2 = dx * dx + dy * dy;
+              if (d2 >= minD * minD || d2 < 1e-6) continue;
+              const d = Math.sqrt(d2);
+              dx /= d; dy /= d;
+              const overlap = (minD - d) * .5;
+              const ma = a.r * a.r, mb = b.r * b.r, inv = 1 / (ma + mb);
+              const wa = mb * inv, wb = ma * inv;
+              a.x -= dx * overlap * wa; a.y -= dy * overlap * wa;
+              b.x += dx * overlap * wb; b.y += dy * overlap * wb;
+              const vn = (b.vx - a.vx) * dx + (b.vy - a.vy) * dy;
+              if (vn < 0) {
+                const imp = -vn * 1.02;
+                a.vx -= dx * imp * wa; a.vy -= dy * imp * wa;
+                b.vx += dx * imp * wb; b.vy += dy * imp * wb;
+              }
+            }
+          }
+
+          for (const p of particles) {
+            if (p.draining) continue;
+            if (p.x < p.r) p.x = p.r;
+            else if (p.x > W - p.r) p.x = W - p.r;
+            if (p.y < p.r) { p.y = p.r; if (p.vy < 0) p.vy = 0; }
+            else if (p.y > floor - p.r) { p.y = floor - p.r; if (p.vy > 0) p.vy = 0; }
+          }
+        }
+        if (particles.length > 220) particles.length = 220;
+      }
+
+      function drawParticles() {
+        /* no blurred glow fallback: the water stays transparent and only
+           faint contour strokes + glints are painted in drawGlints() */
+        if (!goo.hidden) { goo.hidden = true; gooCtx.clearRect(0, 0, W, H); }
+      }
+
+      function drawGlints() {
+        const ctx = fxCtx;
+        for (const p of particles) {
+          const r = Math.max(.6, p.r);
+          const fade = p.draining ? clamp(r / 3, .25, 1) : 1;
+          /* glassy rim like the drop: bright upper-left arc fading to cool
+             blue and a violet caustic bounce on the lower-right */
+          const ring = ctx.createLinearGradient(p.x - r, p.y - r, p.x + r, p.y + r);
+          ring.addColorStop(0, `rgba(248,253,255,${.9 * fade})`);
+          ring.addColorStop(.42, `rgba(205,228,255,${.46 * fade})`);
+          ring.addColorStop(.78, `rgba(170,200,250,${.24 * fade})`);
+          ring.addColorStop(1, `rgba(167,139,250,${.55 * fade})`);
+          ctx.strokeStyle = ring;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r, 0, TAU);
+          ctx.stroke();
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r * .94, 0, TAU);
+          ctx.clip();
+
+          /* soft specular oval carried at the upper-left, as on the bulb */
+          const sx = p.x - r * .36, sy = p.y - r * .4;
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(-.62);
+          ctx.scale(1, .5);
+          const oval = ctx.createRadialGradient(0, 0, 0, 0, 0, r * .62);
+          oval.addColorStop(0, `rgba(255,255,255,${.74 * fade})`);
+          oval.addColorStop(.42, `rgba(235,247,255,${.3 * fade})`);
+          oval.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.fillStyle = oval;
+          ctx.beginPath(); ctx.arc(0, 0, r * .62, 0, TAU); ctx.fill();
+          ctx.restore();
+
+          /* hot specular dot */
+          ctx.shadowColor = `rgba(255,255,255,${.75 * fade})`;
+          ctx.shadowBlur = r * .16;
+          ctx.fillStyle = `rgba(255,255,255,${.95 * fade})`;
+          ctx.beginPath();
+          ctx.arc(sx - r * .1, sy + r * .05, Math.max(.55, r * .13), 0, TAU);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.shadowColor = 'transparent';
+
+          /* violet caustic bounce inside the shadow side */
+          const cx = p.x + r * .42, cy = p.y + r * .46;
+          const bounce = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * .62);
+          bounce.addColorStop(0, `rgba(196,176,255,${.52 * fade})`);
+          bounce.addColorStop(.55, `rgba(167,139,250,${.2 * fade})`);
+          bounce.addColorStop(1, 'rgba(167,139,250,0)');
+          ctx.fillStyle = bounce;
+          ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
+          ctx.restore();
+        }
+      }
+
+      function dropMaxRadius(g) {
+        const cx = g.cx ?? g.bx, cy = g.cy ?? g.by;
+        if (!g.pts) return g.r;
+        let maxR = g.r * .5;
+        for (const p of g.pts) {
+          const d = Math.hypot(p.x - cx, p.y - cy);
+          if (d > maxR) maxR = d;
+        }
+        return maxR;
+      }
+
+      /* radial distance from the lens centre (polygon centroid) to the free
+         surface for 64 directions; lets the refraction warp stay matched to
+         the actual teardrop / wall-clinging outline as it deforms */
+      function rayRadii(g, cx, cy, maxR) {
+        const bins = 320, radii = new Float32Array(bins);
+        if (!g.pts) { radii.fill(g.r); return radii; }
+        const pts = g.pts, n = pts.length;
+        for (let k = 0; k < bins; k++) {
+          const ang = TAU * k / bins, dx = Math.cos(ang), dy = Math.sin(ang);
+          let minT = Infinity;
+          for (let i = 0; i < n; i++) {
+            const p = pts[i], q = pts[(i + 1) % n];
+            const ax = p.x - cx, ay = p.y - cy;
+            const ex = q.x - p.x, ey = q.y - p.y;
+            const denom = dx * ey - dy * ex;
+            if (Math.abs(denom) < 1e-7) continue;
+            const t = (ax * ey - ay * ex) / denom;
+            const u = (ax * dy - ay * dx) / denom;
+            if (t > 1e-3 && u >= -1e-4 && u <= 1 + 1e-4 && t < minT) minT = t;
+          }
+          radii[k] = Number.isFinite(minT) ? minT : maxR;
+        }
+        /* soften polygon facets so compression near the rim bends text smoothly */
+        let tmp = new Float32Array(bins);
+        for (let pass = 0; pass < 3; pass++) {
+          for (let k = 0; k < bins; k++) {
+            const a = radii[(k + bins - 1) % bins], b = radii[k], c = radii[(k + 1) % bins];
+            tmp[k] = (a + 2 * b + c) * .25;
+          }
+          radii.set(tmp);
+        }
+        return radii;
+      }
+
+      /* Curved-surface refraction map for the SVG feDisplacementMap: at the
+         centre the sample matches the 1.6x lens, and toward the rim the sample
+         shifts outward smoothly so it lands on the live page at the outline.
+         The image just inside the rim therefore matches the page outside (no
+         hard zoom cut) while text bends and compresses around the curved flank. */
+      function updateRefractMap(g, minX, minY, stageW, stageH, cx, cy, maxR) {
+        const mw = Math.max(40, Math.min(190, Math.round(stageW / 1.5)));
+        const mh = Math.max(40, Math.min(240, Math.round(stageH / 1.5)));
+        if (warpCanvas.width !== mw || warpCanvas.height !== mh) {
+          warpCanvas.width = mw;
+          warpCanvas.height = mh;
+        }
+        const img = warpCtx.createImageData(mw, mh);
+        const data = img.data;
+        const cxL = cx - minX, cyL = cy - minY;
+        const radii = rayRadii(g, cx, cy, maxR);
+        const bins = radii.length;
+        const peak = Math.max(1, (MAG - 1) * maxR);
+        for (let y = 0, idx = 0; y < mh; y++) {
+          const py = (y + .5) * stageH / mh - cyL;
+          for (let x = 0; x < mw; x++, idx += 4) {
+            const px = (x + .5) * stageW / mw - cxL;
+            const r2 = px * px + py * py;
+            let ox = 0, oy = 0;
+            if (r2 > 1e-4) {
+              const r = Math.sqrt(r2);
+              let ang = Math.atan2(py, px);
+              if (ang < 0) ang += TAU;
+              const fi = ang / TAU * bins;
+              const i0 = Math.floor(fi) % bins;
+              const i1 = (i0 + 1) % bins;
+              const fr = fi - Math.floor(fi);
+              const R = radii[i0] + (radii[i1] - radii[i0]) * fr;
+              const u = r / Math.max(R, .001);
+              /* keep the outward sweep continuous across the rim: clamping the
+                 radial factor only (not zeroing displacement) avoids a jump at
+                 the polygon edge, so the sample meets the page outside exactly */
+              const f = Math.min(1, u * u);
+              ox = px * f / maxR;
+              oy = py * f / maxR;
+            }
+            data[idx] = Math.max(0, Math.min(255, Math.round(127.5 + 127.5 * ox)));
+            data[idx + 1] = Math.max(0, Math.min(255, Math.round(127.5 + 127.5 * oy)));
+            data[idx + 2] = 128;
+            data[idx + 3] = 255;
+          }
+        }
+        warpCtx.putImageData(img, 0, 0);
+        refractMapEl.setAttribute('href', warpCanvas.toDataURL('image/png'));
+        refractMapEl.setAttribute('x', '0');
+        refractMapEl.setAttribute('y', '0');
+        refractMapEl.setAttribute('width', String(stageW));
+        refractMapEl.setAttribute('height', String(stageH));
+        refractFilter.setAttribute('x', '0');
+        refractFilter.setAttribute('y', '0');
+        refractFilter.setAttribute('width', String(stageW));
+        refractFilter.setAttribute('height', String(stageH));
+        refractWarpEl.setAttribute('scale', String(2 * peak));
+      }
+
+      function updateLens(g) {
+        if (drop.mctx && drop.mirror) {
+          drop.mctx.clearRect(0, 0, drop.mirror.width, drop.mirror.height);
+          drop.mctx.drawImage(c, 0, 0);
+        }
+        if (drop.iframes.length) {
+          const reach = 220;
+          for (const f of drop.iframes) {
+            if (f.loaded) continue;
+            if (g.bx + g.r + reach > f.rect.left && g.bx - g.r - reach < f.rect.right &&
+                g.by + g.r + reach > f.rect.top && g.by - g.r - reach < f.rect.bottom) {
+              f.loaded = true;
+              f.el.src = f.src;
+            }
+          }
+        }
+
+        const cx = g.cx ?? g.bx, cy = g.cy ?? g.by;
+        const maxR = dropMaxRadius(g);
+        /* the warp samples up to MAG * R from the lens centre, so the filter
+           box must extend far enough past the silhouette to contain that sweep */
+        const pad = Math.ceil(6 + (MAG - 1) * maxR);
+        const minX = Math.floor(g.minX - pad);
+        const minY = Math.floor(g.minY - pad);
+        const maxX = Math.ceil(g.maxX + pad);
+        const maxY = Math.ceil(g.maxY + pad);
+        const stageW = Math.max(1, maxX - minX);
+        const stageH = Math.max(1, maxY - minY);
+        stageEl.style.left = minX + 'px';
+        stageEl.style.top = minY + 'px';
+        stageEl.style.width = stageW + 'px';
+        stageEl.style.height = stageH + 'px';
+        warpEl.style.width = stageW + 'px';
+        warpEl.style.height = stageH + 'px';
+        updateRefractMap(g, minX, minY, stageW, stageH, cx, cy, maxR);
+        const clip = `path("${shapePath(g, minX, minY)}")`;
+        stageEl.style.clipPath = clip;
+        stageEl.style.webkitClipPath = clip;
+
+        const s = MAG;
+        const X = cx - s * cx;
+        const Y = cy - s * (cy + drop.scrollY);
+        sourceEl.style.transform = `translate3d(${fmt(X - minX)}px,${fmt(Y - minY)}px,0) scale(${s})`;
+        lensEl.style.opacity = '1';
+      }
+
+      function stepDrop(now) {
+        const dt = clamp((now - (drop.lastT || now)) / 1000, .001, .05);
+        drop.lastT = now;
+        if (drop.stickCool > 0) drop.stickCool = Math.max(0, drop.stickCool - dt);
+        if (drop.snapCool > 0) drop.snapCool = Math.max(0, drop.snapCool - dt);
+
+        if (drop.state === 'holding' && now - drop.t0 >= HOLD_MS) activateDrop(now);
+
+        let g = null, path = null;
+
+        if (drop.state === 'attached') {
+          const gp = clamp((now - drop.growStart) / GROW_MS, 0, 1);
+          drop.r = MAX_R * gp * gp * (3 - 2 * gp);
+          drop.rDraw = drop.r * (1 + Math.sin(now * .011) * .004);
+          drop.anchorX = pointer.x;
+          drop.anchorY = pointer.y;
+
+          const rawVx = (drop.anchorX - drop.lastPX) / dt;
+          const rawVy = (drop.anchorY - drop.lastPY) / dt;
+          drop.rawVx = rawVx; drop.rawVy = rawVy;
+          drop.lastPX = drop.anchorX; drop.lastPY = drop.anchorY;
+          const aV = 1 - Math.exp(-dt * 28);
+          drop.pvx += (rawVx - drop.pvx) * aV;
+          drop.pvy += (rawVy - drop.pvy) * aV;
+          drop.pSpeed = Math.hypot(drop.pvx, drop.pvy);
+
+          const hang = NECK + drop.r * .92;
+          const L0 = neckRest(drop.r);
+          const steps = Math.max(1, Math.ceil(dt / .01));
+          const h = dt / steps;
+          for (let i = 0; i < steps; i++) {
+            let dx = drop.bx - drop.anchorX, dy = drop.by - drop.anchorY;
+            let d = Math.hypot(dx, dy);
+            let ux = 0, uy = 1;
+            if (d > .0001) { ux = dx / d; uy = dy / d; } else { d = .0001; }
+            /* a hanging drop only pulls on the cursor when the neck is taut;
+               never push the bulb away when the cursor is closer than rest */
+            const ext = Math.max(0, d - L0);
+            const ax = -ux * SPRING_K * ext - (drop.vx - drop.pvx) * SPRING_CX;
+            const ay = -uy * SPRING_K * ext - drop.vy * SPRING_CY + HANG_G;
+            drop.vx += ax * h;
+            drop.vy += ay * h;
+            drop.bx += drop.vx * h;
+            drop.by += drop.vy * h;
+          }
+
+          const dx = drop.bx - drop.anchorX, dy = drop.by - drop.anchorY;
+          const d = Math.hypot(dx, dy) || .0001;
+          const ux = dx / d, uy = dy / d;
+          const stretch = d - hang;
+          const radialRel = (drop.vx - drop.pvx) * ux + (drop.vy - drop.pvy) * uy;
+          const wobTarget = clamp(stretch * .004 + radialRel * .0001, -.09, .2);
+          for (let i = 0; i < steps; i++) {
+            const wa = (wobTarget - drop.wob) * WOBBLE_K - drop.wobV * WOBBLE_C;
+            drop.wobV += wa * h;
+            drop.wob += drop.wobV * h;
+          }
+          drop.wob = clamp(drop.wob, -.13, .28);
+
+          /* a fast slam into any edge also bursts even while still attached */
+          const gripR = drop.rDraw * .86;
+          const edgeOut = (x) => Math.max(0, x);
+          let burst = false;
+          if (drop.r > 14) {
+            const downSp = Math.max(edgeOut(drop.vy), edgeOut(drop.pvy));
+            const upSp = Math.max(edgeOut(-drop.vy), edgeOut(-drop.pvy));
+            const leftSp = Math.max(edgeOut(-drop.vx), edgeOut(-drop.pvx));
+            const rightSp = Math.max(edgeOut(drop.vx), edgeOut(drop.pvx));
+            if (drop.by + drop.rDraw >= H - WALL_MARGIN - 1 && downSp >= SLAM_SPEED) {
+              burstDrop('floor', drop.bx, H - 2, drop.vx,
+                drop.vy > 0 ? Math.max(drop.vy, drop.pvy) : drop.pvy, drop.rDraw);
+              burst = true;
+            } else if (pointer.y <= WALL_MARGIN + 1 && upSp >= SLAM_SPEED) {
+              burstDrop('ceiling', drop.bx, 0, drop.vx,
+                drop.vy < 0 ? Math.min(drop.vy, drop.pvy) : drop.pvy, drop.rDraw);
+              burst = true;
+            } else if (drop.stickCool <= 0 && drop.bx - gripR <= WALL_MARGIN + 1 && leftSp >= SLAM_SPEED) {
+              burstDrop('left', 0, drop.by, Math.min(drop.vx, drop.pvx), drop.vy, drop.rDraw);
+              burst = true;
+            } else if (drop.stickCool <= 0 && drop.bx + gripR >= W - WALL_MARGIN - 1 && rightSp >= SLAM_SPEED) {
+              burstDrop('right', W, drop.by, Math.max(drop.vx, drop.pvx), drop.vy, drop.rDraw);
+              burst = true;
+            }
+          }
+          /* the teardrop bulb touching a vertical pane adheres to it: the
+             neck lets go and the drop becomes a clinging rolling drop */
+          if (!burst && drop.state === 'attached') {
+            let stickSide = 0;
+            if (drop.bx - gripR <= WALL_MARGIN + 1) stickSide = -1;
+            else if (drop.bx + gripR >= W - WALL_MARGIN - 1) stickSide = 1;
+            if (stickSide && drop.r > 14 && drop.stickCool <= 0) {
+              stickToWall(stickSide, true, now);
+            } else if (drop.snapCool <= 0 && now - drop.growStart > 320 && ((drop.pSpeed > 120 && stretch > SNAP_STRETCH) || drop.pSpeed > SNAP_SPEED)) {
+              detachDrop('snap');
+            }
+          }
+        } else if (drop.state === 'flying') {
+          drop.vy += FLY_G * dt;
+          drop.vx *= Math.exp(-.2 * dt);
+          drop.vy *= Math.exp(-.025 * dt);
+          drop.bx += drop.vx * dt;
+          drop.by += drop.vy * dt;
+          const rr = drop.rDraw = Math.max(drop.r, .01);
+          const floor = H - 2;
+          if (drop.by + rr >= floor) {
+            /* floor splash: crown sprays up/outward, biased by travel direction */
+            burstDrop('floor', drop.bx, floor, drop.vx, Math.max(drop.vy, 0), rr);
+          } else if (drop.by - rr <= 0) {
+            /* ceiling splash: spray bursts down and sideways below the impact */
+            burstDrop('ceiling', drop.bx, 0, drop.vx, drop.vy, rr);
+          } else {
+            const hitLeft = drop.bx - rr <= WALL_MARGIN;
+            const hitRight = drop.bx + rr >= W - WALL_MARGIN;
+            if (hitLeft || hitRight) {
+              const side = hitLeft ? -1 : 1;
+              const impact = Math.max(0, hitLeft ? -drop.vx : drop.vx);
+              if (drop.stickCool <= 0 && impact >= WALL_SPLASH_SPEED) {
+                /* flung hard into a side pane: burst outward into the room */
+                burstDrop(hitLeft ? 'left' : 'right', hitLeft ? 0 : W,
+                  drop.by, drop.vx, drop.vy, rr);
+              } else if (drop.stickCool <= 0) {
+                /* gentle contact clings instead: roll down the pane */
+                drop.bx = side < 0 ? WALL_MARGIN + rr : W - WALL_MARGIN - rr;
+                stickToWall(side, false, now);
+              } else {
+                if (drop.bx - rr < 0) { drop.bx = rr; if (drop.vx < 0) drop.vx *= -.45; }
+                else if (drop.bx + rr > W) { drop.bx = W - rr; if (drop.vx > 0) drop.vx *= -.45; }
+              }
+            }
+          }
+        } else if (drop.state === 'stuck') {
+          /* sticking to a vertical pane: a cursor-tethered drop follows the
+             pointer up/down the wall (and peels off when the cursor moves away),
+             while a released drop runs down under near-free-fall gravity with
+             its tail stretching and bulb wobbling until it splashes */
+          if (drop.growStart > 0 && now - drop.growStart < GROW_MS) {
+            const gp = clamp((now - drop.growStart) / GROW_MS, 0, 1);
+            drop.r = MAX_R * gp * gp * (3 - 2 * gp);
+          }
+          const r = Math.max(drop.r, .01);
+          drop.rDraw = r;
+          drop.wallWobV += ((0 - drop.wallWob) * 110 - drop.wallWobV * 9) * dt;
+          drop.wallWob += drop.wallWobV * dt;
+          drop.wallWob = clamp(drop.wallWob, -.14, .26);
+
+          const floor = H - 2;
+          const minBy = r * 1.52 + WALL_MARGIN;
+          const maxBy = Math.max(minBy, floor - r * .98);
+          if (drop.wallTether) {
+            if (wallAway(pointer.x) > drop.wallPeelX) {
+              peelFromWall(now);
+            } else {
+              const targetY = clamp(pointer.y + drop.wallTetherY, minBy, maxBy);
+              const ay = (targetY - drop.by) * WALL_TETHER_K - drop.vy * WALL_TETHER_C;
+              drop.vy += ay * dt;
+              drop.by += drop.vy * dt;
+              if (targetY >= maxBy - .01 || drop.by >= maxBy - .6) drop.by = maxBy;
+            }
+          }
+          if (drop.state === 'stuck') {
+            if (!drop.wallTether) {
+              if (drop.pointerDown && drop.grab) {
+                /* grabbing a rolling drop holds it still until peeled or clicked */
+                drop.vy = 0;
+              } else {
+                drop.vy += (WALL_G - WALL_DRAG * drop.vy) * dt;
+                drop.vy = Math.min(drop.vy, WALL_MAX_V);
+                drop.by += drop.vy * dt;
+              }
+            }
+            drop.by = Math.max(drop.by, minBy);
+            if (drop.by >= maxBy) {
+              drop.by = maxBy;
+              const gv = Math.max(260, drop.vy);
+              const side = drop.wall;
+              const wallX = side < 0 ? WALL_MARGIN : W - WALL_MARGIN;
+              const into = -side;
+              const ix = clamp(wallX + into * r * 1.15, r * 1.05, Math.max(r * 1.05, W - r * 1.05));
+              burstDrop('floor', ix, floor, into * r * .9, gv, r);
+            }
+          }
+        }
+
+        stepBeads(dt);
+        stepParticles(dt);
+        if (particles.length) {
+          let rendered = false;
+          if (fluidGl) {
+            rendered = renderFluid(now);
+            if (rendered) {
+              fluid.hidden = false;
+              if (!goo.hidden) { goo.hidden = true; gooCtx.clearRect(0, 0, W, H); }
+            }
+          }
+          if (!rendered) drawParticles();
+        } else {
+          if (!goo.hidden) { goo.hidden = true; gooCtx.clearRect(0, 0, W, H); }
+          if (!fluid.hidden) fluid.hidden = true;
+        }
+
+        if (drop.state === 'attached' || drop.state === 'flying' || drop.state === 'stuck') {
+          g = pointerShape();
+          path = shapePath(g, 0, 0);
+          updateLens(g);
+        }
+
+        const holdingRing = drop.state === 'holding' && now - drop.t0 >= HOLD_DELAY;
+        if (!holdingRing && !g && !beads.length && !particles.length) {
+          if (!fx.hidden) { fxCtx.clearRect(0, 0, W, H); fx.hidden = true; }
+          return;
+        }
+        fx.hidden = false;
+        fxCtx.clearRect(0, 0, W, H);
+        if (particles.length && !fluidGl) drawGlints();
+        if (beads.length) drawBeads();
+        if (holdingRing) drawHold(now);
+        if (g) drawGlass(g, path, 1);
+      }
+
+      function drawHold(now) {
+        const p = clamp((now - drop.t0) / HOLD_MS, 0, 1);
+        const x = drop.anchorX, y = drop.anchorY;
+        fxCtx.save();
+        fxCtx.lineCap = 'round';
+        fxCtx.lineWidth = 1.5;
+        fxCtx.strokeStyle = 'rgba(167,139,250,.24)';
+        fxCtx.beginPath(); fxCtx.arc(x, y, 14, 0, TAU); fxCtx.stroke();
+        if (p > .002) {
+          fxCtx.strokeStyle = 'rgba(196,181,253,.96)';
+          fxCtx.shadowColor = 'rgba(167,139,250,.9)';
+          fxCtx.shadowBlur = 8;
+          fxCtx.beginPath(); fxCtx.arc(x, y, 14, -Math.PI / 2, -Math.PI / 2 + TAU * p); fxCtx.stroke();
+        }
+        fxCtx.fillStyle = `rgba(196,181,253,${.38 + .55 * p})`;
+        fxCtx.shadowColor = 'rgba(167,139,250,.9)';
+        fxCtx.shadowBlur = 8;
+        fxCtx.beginPath(); fxCtx.arc(x, y, 1.8 + 2.6 * p, 0, TAU); fxCtx.fill();
+        fxCtx.restore();
+      }
+
+      function drawGlass(g, path, alpha) {
+        const { bx, by, r } = g;
+        if (r < .8) return;
+        const ctx = fxCtx;
+        const pathObj = new Path2D(path);
+        const cx = g.cx ?? bx, cy = g.cy ?? by;
+        const hx = clamp(-drop.vx * .008, -r * .08, r * .08);
+        const hy = clamp(-drop.vy * .006, -r * .06, r * .06);
+        /* light comes from the upper left; offsets ride the centroid */
+        const ldx = hx - r * .26;
+        const ldy = hy - r * .30;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.clip(pathObj);
+
+        /* clear center, cool rim: gradient anchored at the centroid and
+           stretched slightly along the velocity vector */
+        const speed = Math.hypot(drop.vx, drop.vy);
+        ctx.save();
+        ctx.translate(cx, cy);
+        if (speed > 30) {
+          const va = Math.atan2(drop.vy, drop.vx);
+          const st = clamp(speed / 5200, 0, .1);
+          ctx.rotate(va);
+          ctx.scale(1 + st, 1 - st * .55);
+          ctx.rotate(-va);
+        }
+        const g1 = ctx.createRadialGradient(ldx * .85, ldy * .85, r * .1, 0, 0, r * 1.12);
+        g1.addColorStop(0, 'rgba(255,255,255,0)');
+        g1.addColorStop(.7, 'rgba(170,205,255,0)');
+        g1.addColorStop(.88, 'rgba(120,160,240,.06)');
+        g1.addColorStop(1, 'rgba(120,160,240,0)');
+        ctx.fillStyle = g1;
+        ctx.fillRect(-r * 3.2, -r * 3.2, r * 6.4, r * 6.4);
+        ctx.restore();
+
+        /* soft caustic bloom opposite the light + lit haze, inside the clip */
+        const caucx = cx - ldx * 1.35, caucY = cy - ldy * 1.35;
+        const gc = ctx.createRadialGradient(caucx, caucY, r * .08, caucx, caucY, r * 1.05);
+        gc.addColorStop(0, 'rgba(150,205,255,.11)');
+        gc.addColorStop(.45, 'rgba(150,205,255,.045)');
+        gc.addColorStop(1, 'rgba(150,205,255,0)');
+        ctx.fillStyle = gc;
+        ctx.fillRect(cx - r * 1.6, cy - r * 1.6, r * 3.2, r * 3.2);
+
+        /* soft specular oval + hot dot, carried by the bulb basis */
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.transform(g.e2x / r, g.e2y / r, g.e1x / r, g.e1y / r, 0, 0);
+        const sx = hx - r * .36, sy = hy - r * .4;
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(-.62);
+        ctx.scale(1.12, .4);
+        const g2 = ctx.createRadialGradient(0, 0, 0, 0, 0, r * .34);
+        g2.addColorStop(0, 'rgba(255,255,255,.5)');
+        g2.addColorStop(.36, 'rgba(240,249,255,.2)');
+        g2.addColorStop(.72, 'rgba(225,240,255,.05)');
+        g2.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g2;
+        ctx.beginPath(); ctx.arc(0, 0, r * .34, 0, TAU); ctx.fill();
+        ctx.restore();
+        ctx.shadowColor = 'rgba(255,255,255,.82)';
+        ctx.shadowBlur = r * .075;
+        ctx.fillStyle = 'rgba(255,255,255,.94)';
+        ctx.beginPath(); ctx.arc(sx - r * .07, sy + r * .02, Math.max(.9, r * .043), 0, TAU); ctx.fill();
+        ctx.restore();
+
+        /* clipped inner strokes: shift the same deformed outline toward the
+           light (or away from it) so rims, sheen and caustics bend with the
+           silhouette and wall contact instead of sitting on top as fixed arcs */
+        const strokeRim = (dx, dy, stops, width, blur, shadow) => {
+          ctx.save();
+          ctx.translate(dx, dy);
+          const grad = ctx.createLinearGradient(g.minX - dx, g.minY - dy, g.maxX - dx, g.maxY - dy);
+          for (const st of stops) grad.addColorStop(st[0], st[1]);
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = width;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          if (blur) { ctx.shadowColor = shadow; ctx.shadowBlur = blur; }
+          ctx.stroke(pathObj);
+          ctx.restore();
+        };
+        strokeRim(
+          0, 0,
+          [[0, 'rgba(6,10,24,.24)'], [.55, 'rgba(6,10,24,.1)'], [1, 'rgba(6,10,24,.2)']],
+          Math.max(2, r * .085), 0, ''
+        );
+        strokeRim(
+          ldx * .42, ldy * .42,
+          [[0, 'rgba(255,255,255,.24)'], [.4, 'rgba(225,240,255,.1)'], [.68, 'rgba(200,225,255,0)']],
+          Math.max(2, r * .2), r * .13, 'rgba(210,235,255,.42)'
+        );
+        strokeRim(
+          ldx * .34, ldy * .34,
+          [[0, 'rgba(255,255,255,.9)'], [.42, 'rgba(224,240,255,.34)'], [.7, 'rgba(200,225,255,0)']],
+          Math.max(1, r * .024), r * .08, 'rgba(210,235,255,.55)'
+        );
+        strokeRim(
+          -ldx * .46, -ldy * .46,
+          [[0, 'rgba(180,220,255,0)'], [.48, 'rgba(180,220,255,0)'], [.8, 'rgba(196,228,255,.44)'], [1, 'rgba(167,139,250,.36)']],
+          Math.max(1.4, r * .055), r * .15, 'rgba(175,215,255,.5)'
+        );
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalAlpha = alpha * .9;
+        const rim = ctx.createLinearGradient(
+          cx + ldx * 1.6, cy + ldy * 1.6,
+          cx - ldx * 1.8, cy - ldy * 1.8
+        );
+        rim.addColorStop(0, 'rgba(245,252,255,.62)');
+        rim.addColorStop(.36, 'rgba(205,228,255,.22)');
+        rim.addColorStop(.72, 'rgba(160,190,245,.1)');
+        rim.addColorStop(1, 'rgba(190,170,255,.3)');
+        ctx.strokeStyle = rim;
+        ctx.lineWidth = 1;
+        ctx.stroke(pathObj);
+        ctx.restore();
+      }
+
+      function drawBeads() {
+        for (const b of beads) {
+          const a = clamp(1 - b.t / b.ttl, 0, 1);
+          const gr = fxCtx.createRadialGradient(b.x - b.r * .3, b.y - b.r * .3, 0, b.x, b.y, b.r);
+          gr.addColorStop(0, `rgba(255,255,255,${.9 * a})`);
+          gr.addColorStop(.45, `rgba(196,181,253,${.55 * a})`);
+          gr.addColorStop(1, `rgba(109,91,208,${.25 * a})`);
+          fxCtx.fillStyle = gr;
+          fxCtx.beginPath(); fxCtx.arc(b.x, b.y, b.r, 0, TAU); fxCtx.fill();
+        }
+      }
+
+      addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.ctrlKey || e.metaKey) return;
+        pointer.x = e.clientX; pointer.y = e.clientY;
+        if (drop.state === 'attached') {
+          /* a second click lets go of the drop */
+          drop.pointerDown = true;
+          blockClick = true;
+          document.documentElement.classList.add('drop-active');
+          detachDrop('click');
+          e.preventDefault();
+          return;
+        }
+        if (drop.state === 'stuck') {
+          if (drop.wallTether) {
+            /* holding keeps guiding the tethered drop; releasing lets go so it
+               rolls down the pane */
+            drop.pointerDown = true;
+            drop.grab = null;
+            blockClick = true;
+            document.documentElement.classList.add('drop-active');
+            e.preventDefault();
+            return;
+          }
+          /* press near a rolling drop: drag away from the pane to peel it back
+             onto the cursor, or release in place to let it fall off */
+          const g = pointerShape();
+          const near = e.clientX > g.minX - 12 && e.clientX < g.maxX + 12 &&
+            e.clientY > g.minY - 12 && e.clientY < g.maxY + 12;
+          if (near) {
+            drop.pointerDown = true;
+            drop.grab = { x: pointer.x, y: pointer.y, away0: wallAway(pointer.x) };
+            blockClick = true;
+            document.documentElement.classList.add('drop-active');
+            e.preventDefault();
+          }
+          return;
+        }
+        if (drop.state !== 'idle') return;
+        const t = e.target;
+        const ui = t.closest && t.closest('a, summary, button, iframe, input, select, textarea, label, .name-menu');
+        if (!ui && drop.state === 'idle') {
+          const target = findGrabTarget(e.clientX, e.clientY);
+          if (target) {
+            if (e.pointerType === 'touch') {
+              beginDrag(target, e.clientX, e.clientY);
+              e.preventDefault();
+              return;
+            }
+            pendingDrag = { ...target, x: e.clientX, y: e.clientY };
+          }
+        }
+        startHold(e);
+      }, { passive: false });
 
       addEventListener('pointermove', (e) => {
         pointer.x = e.clientX; pointer.y = e.clientY;
-        if (!drag) {
+        if (drop.state === 'stuck') {
+          if (drop.wallTether) {
+            if (!drop.pointerDown) document.body.style.cursor = 'grab';
+            return;
+          }
+          if (drop.pointerDown) {
+            if (drop.grab) {
+              const away = wallAway(pointer.x);
+              const r = drop.rDraw || drop.r;
+              const clearW = r * .96 + 6;
+              const peel = away > clearW && away > drop.grab.away0 + 14 &&
+                Math.hypot(pointer.x - drop.grab.x, pointer.y - drop.grab.y) > 12;
+              if (peel) peelFromWall(performance.now());
+            }
+            return;
+          }
+          const g = pointerShape();
+          const near = pointer.x > g.minX - 12 && pointer.x < g.maxX + 12 &&
+            pointer.y > g.minY - 12 && pointer.y < g.maxY + 12;
+          document.body.style.cursor = near ? 'grab' : '';
+          return;
+        }
+        if (pendingDrag && !drag) {
+          if (Math.hypot(e.clientX - pendingDrag.x, e.clientY - pendingDrag.y) > GRAB_MOVE) {
+            const target = pendingDrag;
+            pendingDrag = null;
+            beginDrag(target, e.clientX, e.clientY);
+          }
+        }
+        if (drop.state === 'holding' && Math.hypot(e.clientX - drop.startX, e.clientY - drop.startY) > HOLD_MOVE) {
+          pendingDrag = null;
+          cancelHold();
+        }
+        if (!drag && drop.state === 'idle') {
           const ui = e.target.closest && e.target.closest('a, summary, button, iframe');
           const near = !ui && ((!anim && nearestLetter(e.clientX, e.clientY)) || nearestPetal(e.clientX, e.clientY));
           document.body.style.cursor = near ? 'grab' : '';
         }
       });
 
-      function release() {
+      addEventListener('selectstart', (e) => {
+        if (drag || pendingDrag || drop.state === 'attached' || drop.state === 'stuck') e.preventDefault();
+      });
+
+      addEventListener('dragstart', (e) => {
+        if (drag || pendingDrag || drop.state === 'attached' || drop.state === 'flying' || drop.state === 'stuck') {
+          e.preventDefault();
+          return;
+        }
+        if (drop.state === 'holding') cancelHold();
+      });
+
+      function release(e) {
+        if (e && e.button !== 0) return;
+        pendingDrag = null;
+        if (drop.state === 'holding') cancelHold();
+        else if (drop.state === 'attached' && drop.pointerDown) drop.pointerDown = false;
+        else if (drop.state === 'stuck' && drop.pointerDown) {
+          if (drop.wallTether) {
+            /* letting go of the click releases the tethered drop to roll down */
+            drop.wallTether = false;
+            drop.vy = clamp(Math.max(drop.vy, 0), 0, WALL_MAX_V);
+          } else if (drop.grab) {
+            /* a click on a rolling drop lets it fall off the pane */
+            dropFromWall(performance.now());
+          }
+        }
+        drop.pointerDown = false;
+        drop.grab = null;
         if (drag) drag.thrown = true;
         drag = null;
         document.body.style.cursor = '';
+        document.documentElement.classList.remove('no-select', 'drop-active');
         setTimeout(() => blockClick = false, 0);
       }
+      function abortAll() {
+        pendingDrag = null;
+        if (drag) drag.thrown = true;
+        drag = null;
+        blockClick = false;
+        abortDrop(true);
+        document.body.style.cursor = '';
+        document.documentElement.classList.remove('no-select', 'drop-active');
+      }
       addEventListener('pointerup', release);
-      addEventListener('pointercancel', release);
-      addEventListener('blur', release);
+      addEventListener('pointercancel', abortAll);
+      addEventListener('blur', abortAll);
+      addEventListener('pointerdown', (e) => {
+        if (e.button === 2 && drop.state !== 'idle') abortAll();
+      }, true);
+      addEventListener('contextmenu', () => {
+        if (drop.state !== 'idle') abortAll();
+      }, true);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) abortAll();
+      });
 
       addEventListener('click', (e) => {
         if (blockClick) { e.preventDefault(); e.stopPropagation(); blockClick = false; }
@@ -364,6 +2251,7 @@
         if (anim && now - anim.t0 > anim.dur + L.length * anim.stagger + 100) anim = null;
         if (!anim && L.length && !drag && L.every(l => l.depleted)) startReassembly();
 
+        stepDrop(now);
         requestAnimationFrame(draw);
       }
 
@@ -456,9 +2344,15 @@
         if (!nameMenu.hidden && !nameMenu.contains(e.target)) closeNameMenu();
       }, true);
       addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && !nameMenu.hidden) closeNameMenu();
+        if (e.key !== 'Escape') return;
+        if (!nameMenu.hidden) closeNameMenu();
+        if (drop.state === 'holding') cancelHold();
+        else if (drop.state === 'attached') detachDrop('click');
       });
       addEventListener('scroll', closeNameMenu, { passive: true });
+      addEventListener('scroll', () => {
+        if (drop.state !== 'idle') abortDrop();
+      }, { passive: true });
       addEventListener('resize', closeNameMenu);
 
       addEventListener('resize', resize); resize();
