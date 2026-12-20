@@ -14,7 +14,10 @@ Personal site for [sametyildiz.dev](https://sametyildiz.dev), published with Git
   touching the rest of the site.
 - `playground/` — a Three.js scene with rigged SpongeBob and Patrick models.
 - `fonts/` — self-hosted JetBrains Mono (no external font requests).
-- `404.html`, `favicon.svg`, `robots.txt`, `sitemap.xml` — site plumbing.
+- `404.html`, `robots.txt`, `sitemap.xml`, and the favicon/app icon set
+  (`favicon.ico`, `favicon-16x16.png`, `favicon-32x32.png`,
+  `apple-touch-icon.png`, `android-chrome-192x192.png`,
+  `android-chrome-512x512.png`, `site.webmanifest`) — site plumbing.
 - `boxcut/` and `caffeine/` are **not** committed. The deploy workflow builds
   them from their own repositories (`sayildiz/boxcut`, `sayildiz/caffeine-tracker`)
   and copies them into the published site.
